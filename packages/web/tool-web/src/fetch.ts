@@ -8,7 +8,7 @@
 import { createRequire } from 'node:module'
 import type { Context } from '@deepseek-ai/cordis'
 import type TurndownService from 'turndown'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolResult, WebFetchResultView } from '@deepseek-ai/dsh-tools'
 import type { WebFetchBody, WebFetchResult } from '@deepseek-ai/dsh-web'
 import { assertNever, type JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -118,7 +118,7 @@ function markdownRules(instance: TurndownService): void {
 
 /**
  * Validate value constraints the schema DSL can't express: a non-blank `url`.
- * Throws a plain `Error` otherwise. No timeout parameter — the tool-call budget
+ * Throws `ToolArgsError` otherwise. No timeout parameter — the tool-call budget
  * is deployment policy declared via `fetchTimeoutMs` config and enforced by
  * `@deepseek-ai/dsh-tool-call-timeout-policy`, not a model argument.
  *
@@ -126,7 +126,7 @@ function markdownRules(instance: TurndownService): void {
  * @returns the arguments as the seam's request fields.
  */
 export function parseFetchArgs(args: { url: string }): { url: string } {
-  if (args.url.trim().length === 0) throw new Error('url must be a non-empty string')
+  if (args.url.trim().length === 0) throw new ToolArgsError(['url must be a non-empty string'])
   return { url: args.url }
 }
 
