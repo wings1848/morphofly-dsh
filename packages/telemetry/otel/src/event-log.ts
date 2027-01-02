@@ -116,7 +116,7 @@ export class EventLogReporter {
       return this.pipeline
     } catch (error) {
       this.failed = true
-      const failure = error instanceof Error ? error : new Error(String(error))
+      const failure = error instanceof Error ? error : /* plain-error: pre-existing fork error contract */ new Error(String(error))
       this.options.onFailure('Product telemetry pipeline failed to load', failure)
       return undefined
     }

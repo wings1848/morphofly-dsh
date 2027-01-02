@@ -54,7 +54,7 @@ export function tunedExecArgv(
   const profile = env.DSH_MEMORY_PROFILE ?? DEFAULT_MEMORY_PROFILE
   const flags = MEMORY_PROFILES[profile]
   if (flags === undefined) {
-    throw new Error(
+    throw /* plain-error: pre-existing fork error contract */ new Error(
       `dsh: DSH_MEMORY_PROFILE must be one of ${Object.keys(MEMORY_PROFILES).join(', ')}, received ${JSON.stringify(profile)}`,
     )
   }

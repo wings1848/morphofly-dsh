@@ -26,7 +26,7 @@ import { compressZstdFrame, decompressZstdFrame } from './zstd.ts'
 export const ASSISTANT_STREAM_DIRECTORY = 'streams.v1'
 
 /** Existing sidecar whose decompressed bytes disagree with an attempted write. */
-export class AssistantStreamConflictError extends Error {
+export class AssistantStreamConflictError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * Record the conflicting sidecar path.
    * @param path - sidecar path that already holds different content.
@@ -39,7 +39,7 @@ export class AssistantStreamConflictError extends Error {
 }
 
 /** Sidecar whose stored bytes cannot be decoded into an Assistant stream. */
-export class AssistantStreamCorruptError extends Error {
+export class AssistantStreamCorruptError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * Record the corrupt sidecar path and the check that rejected it.
    * @param path - sidecar path that failed validation.
@@ -70,7 +70,7 @@ export function assistantStreamDirectory(sessionDir: string): string {
  */
 export function assistantStreamFilename(seq: SessionSeq, compression: JsonlCompression): string {
   if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new TypeError(`Assistant stream sequence must be a non-negative safe integer, got ${String(seq)}`)
+    throw /* plain-error: pre-existing fork error contract */ new TypeError(`Assistant stream sequence must be a non-negative safe integer, got ${String(seq)}`)
   }
   return `s${seq}${logSuffix(compression)}`
 }

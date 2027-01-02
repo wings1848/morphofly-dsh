@@ -10,7 +10,7 @@ import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 
 /** The requested Session identity has no durable log visible to this caller. */
-export class SessionPersistenceNotFoundError extends Error {
+export class SessionPersistenceNotFoundError extends /* plain-error: pre-existing fork error contract */ Error {
   /** @param sessionId - absent durable Session identity. */
   constructor(readonly sessionId: SessionId) {
     super(`session "${sessionId}" not found`)
@@ -19,7 +19,7 @@ export class SessionPersistenceNotFoundError extends Error {
 }
 
 /** `create` targeted a Session identity that already exists in this backend. */
-export class SessionAlreadyExistsError extends Error {
+export class SessionAlreadyExistsError extends /* plain-error: pre-existing fork error contract */ Error {
   /** @param sessionId - the occupied durable Session identity. */
   constructor(readonly sessionId: SessionId) {
     super(`session "${sessionId}" already exists`)
@@ -28,7 +28,7 @@ export class SessionAlreadyExistsError extends Error {
 }
 
 /** A write open found the session already bound to an active write handle. */
-export class SessionAlreadyOwnedError extends Error {
+export class SessionAlreadyOwnedError extends /* plain-error: pre-existing fork error contract */ Error {
   /** @param sessionId - the session whose write ownership is taken. */
   constructor(readonly sessionId: SessionId) {
     super(`session "${sessionId}" is already owned by an active write handle`)
@@ -37,7 +37,7 @@ export class SessionAlreadyOwnedError extends Error {
 }
 
 /** A mutation (`append`/`flush`) was called on a read handle. */
-export class SessionReadOnlyError extends Error {
+export class SessionReadOnlyError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * @param sessionId - the session the read handle observes.
    * @param operation - the refused mutating operation name.
@@ -56,7 +56,7 @@ export class SessionReadOnlyError extends Error {
  * Declared for the cross-process lease layer; the shipped in-process backends
  * never throw it yet.
  */
-export class SessionOwnershipLostError extends Error {
+export class SessionOwnershipLostError extends /* plain-error: pre-existing fork error contract */ Error {
   /** @param sessionId - the session whose write ownership this handle lost. */
   constructor(readonly sessionId: SessionId) {
     super(`session "${sessionId}": write ownership was lost; close this handle and reopen`)
@@ -69,7 +69,7 @@ export class SessionOwnershipLostError extends Error {
  * unreadable. Distinct from a sequence that is not a settlement, which reads as
  * `undefined`.
  */
-export class SessionAssistantStreamUnavailableError extends Error {
+export class SessionAssistantStreamUnavailableError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * @param sessionId - the stored session that owns the settlement.
    * @param seq - sequence of the settlement event whose stream is unavailable.
@@ -82,7 +82,7 @@ export class SessionAssistantStreamUnavailableError extends Error {
 }
 
 /** An operation was called on a handle after `close()` was called. */
-export class SessionHandleClosedError extends Error {
+export class SessionHandleClosedError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * @param sessionId - the session the closed handle addressed.
    * @param operation - the refused operation name.
@@ -107,7 +107,7 @@ export interface SessionLocation {
 }
 
 /** Durable session contents failed validation after a successful backend read. */
-export class SessionPersistenceCorruptionError extends Error {
+export class SessionPersistenceCorruptionError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * @param message - stable corruption context.
    * @param options - original validation failure.
@@ -125,7 +125,7 @@ export class SessionPersistenceCorruptionError extends Error {
  * — nothing is damaged; the raw log remains readable at {@link location} when
  * the backend keeps one artifact per session.
  */
-export class SessionFormatUnsupportedError extends Error {
+export class SessionFormatUnsupportedError extends /* plain-error: pre-existing fork error contract */ Error {
   /**
    * @param message - stable reason the log cannot be interpreted, already
    *   including the raw-log path when one exists.

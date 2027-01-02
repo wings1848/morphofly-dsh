@@ -377,21 +377,21 @@ export async function readEmbeddedAssistantStream(
   try {
     row = JSON.parse(rowBytes.toString('utf8'))
   } catch (error: unknown) {
-    throw new Error(`historical generation row ${seq} is not valid JSON: "${path}"`, { cause: error })
+    throw /* plain-error: pre-existing fork error contract */ new Error(`historical generation row ${seq} is not valid JSON: "${path}"`, { cause: error })
   }
   if (typeof row !== 'object' || row === null || Array.isArray(row)) {
-    throw new Error(`historical generation row ${seq} is not a JSON object: "${path}"`)
+    throw /* plain-error: pre-existing fork error contract */ new Error(`historical generation row ${seq} is not a JSON object: "${path}"`)
   }
   const record = row as Record<string, unknown>
   if (record['seq'] !== seq) {
-    throw new Error(`historical generation row ${seq} identifies sequence ${String(record['seq'])}: "${path}"`)
+    throw /* plain-error: pre-existing fork error contract */ new Error(`historical generation row ${seq} identifies sequence ${String(record['seq'])}: "${path}"`)
   }
   const stream = embeddedStreamOf(record)
   if (stream === undefined) return undefined
   try {
     expandAssistantStream(stream)
   } catch (error: unknown) {
-    throw new Error(`historical generation row ${seq} carries an invalid embedded Assistant stream: "${path}"`, { cause: error })
+    throw /* plain-error: pre-existing fork error contract */ new Error(`historical generation row ${seq} carries an invalid embedded Assistant stream: "${path}"`, { cause: error })
   }
   return stream
 }
@@ -720,7 +720,7 @@ function decodeCurrentGeneration(
     const plaintext = decoder.decode(bytes, frames)
     const header = plaintext.next()
     /* v8 ignore next -- a non-empty structural frame list yields once or throws. */
-    if (header.done) throw new Error('empty or header-less Zstandard session log')
+    if (header.done) throw /* plain-error: pre-existing fork error contract */ new Error('empty or header-less Zstandard session log')
     assertIndependentHeaderFrame(header.value)
     const scanner = new SessionLogScanner(header.value, 'strict')
     for (const chunk of plaintext) scanner.write(chunk)

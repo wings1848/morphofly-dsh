@@ -21,8 +21,9 @@ interface UserMessage extends MessageBase {
 /**
  * The merge-extensible, append-only source of truth for an agent interaction.
  * Message history is derived from this log. Every event is lossless JSON and
- * sequence numbers stay contiguous. Assistant attempt events embed their exact
- * compact raw streams so persistence stores one durable settlement per attempt.
+ * sequence numbers stay contiguous. Assistant settlement events keep only the
+ * scalars synchronous folds read; persistence stores their exact compact raw
+ * streams in Session-local sidecars.
  */
 interface SessionEventMap {
   /**
@@ -87,17 +88,25 @@ interface SessionEventMap {
     turn: number
     step: number
     message: AssistantMessage
-    /** Exact timed model stream, compacted without joining delta boundaries. */
-    stream: AssistantStreamRecord[]
     usage?: TokenUsage
     interrupted?: true
+    /** Epoch milliseconds of the first output token; absent when the stream carried none. */
+    firstTokenTime?: number
   }
   /**
-   * One model attempt that committed no surface message. The embedded stream
-   * preserves a failed, retried, cancelled, or stream-error attempt that
-   * reached settlement without fabricating model-visible history.
+   * One model attempt that committed no surface message. The Session-local
+   * sidecar preserves the exact timed stream of a failed, retried, cancelled,
+   * or stream-error attempt that reached settlement without fabricating
+   * model-visible history; the event keeps only the scalars that synchronous
+   * folds need.
    */
-  'assistant/attempt': { turn: number; step: number; stream: AssistantStreamRecord[] }
+  'assistant/attempt': {
+    turn: number
+    step: number
+    usage?: TokenUsage
+    /** Epoch milliseconds of the first output token; absent when the stream carried none. */
+    firstTokenTime?: number
+  }
   /**
    * The model requested one tool invocation: `name` with the raw `arguments`
    * JSON string exactly as the model produced it (unparsed). `callId` pairs the
@@ -348,7 +357,7 @@ type SurfaceOp =
 type SurfaceIntent<T extends SurfaceEventType = SurfaceEventType> = {
   surfaceOp: SurfaceOp
 } & (T extends 'assistant/message' ? {
-  /** Assistant messages embed their provider stream instead of citing source events. */
+  /** Assistant messages never cite earlier source events. */
   sourceEventSeqs?: never
 } : {
   /** Complete non-empty set of known earlier source-event seqs. */
@@ -638,6 +647,22 @@ interface Session {
   ): SessionEvent<T>
 
   /**
+   * Append one event together with a non-durable side payload carried for the
+   * persistence writer's synchronous `session/event` listener.
+   */
+  appendWithCarry<T extends SessionEventType>(
+    type: T,
+    data: SessionEventMap[T],
+    carry: SessionAppendCarry,
+    ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
+  ): SessionEvent<T>
+
+  /**
+   * Claim the side payload carried by one append. Returns it at most once.
+   */
+  takeAssistantStream(seq: SessionSeq): readonly AssistantStreamRecord[] | undefined
+
+  /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The Session implementation maintains
@@ -776,6 +801,20 @@ declare class Session implements SessionInterface {
       data: SessionEventMap[T],
       ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
     ): SessionEvent<T>;
+  /**
+     * Append one event together with a non-durable side payload carried for the
+     * persistence writer's synchronous `session/event` listener.
+     */
+  appendWithCarry<T extends SessionEventType>(
+      type: T,
+      data: SessionEventMap[T],
+      carry: SessionAppendCarry,
+      ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
+    ): SessionEvent<T>;
+  /**
+     * Claim the side payload carried by one append. Returns it at most once.
+     */
+  takeAssistantStream(seq: SessionSeq): readonly AssistantStreamRecord[] | undefined;
   /**
      * Read the latest canonical request header without opening a live Session.
      * @param data - the Session data whose registered state holds the header.

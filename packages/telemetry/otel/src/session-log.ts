@@ -271,7 +271,7 @@ export class SessionLogReporter {
       return this.logger
     } catch (error) {
       this.failed = true
-      const failure = error instanceof Error ? error : new Error(String(error))
+      const failure = error instanceof Error ? error : /* plain-error: pre-existing fork error contract */ new Error(String(error))
       this.options.onFailure('Session log pipeline failed to load', failure)
       return undefined
     }

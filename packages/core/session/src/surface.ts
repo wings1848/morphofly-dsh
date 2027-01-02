@@ -320,7 +320,7 @@ export function assertSourceEventReferences(
 ): void {
   const raw: unknown = event.sourceEventSeqs
   if (event.type === 'assistant/message' && raw !== undefined) {
-    throw new Error('assistant/message cannot carry sourceEventSeqs')
+    throw /* plain-error: pre-existing fork error contract */ new Error('assistant/message cannot carry sourceEventSeqs')
   }
   const sources = new Set<SessionSeq>()
   if (raw !== undefined) {

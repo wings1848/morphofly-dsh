@@ -47,7 +47,11 @@ function world(): World {
       },
     },
     sessions: { list: () => children },
-    get: (name: string) => (name === 'jobs' ? owner.jobs : name === 'terminals' ? owner.terminals : undefined),
+    get: (name: string) => {
+      if (name === 'jobs') return owner.jobs
+      if (name === 'terminals') return owner.terminals
+      return undefined
+    },
     logger: { warn: (message: string) => { warnings.push(message) } },
   } as Context
   const owner: World = {
