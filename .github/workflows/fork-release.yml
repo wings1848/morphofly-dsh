@@ -188,7 +188,7 @@ jobs:
             fi
             gh release create "$TAG" "$ARTIFACT" "$MANIFEST" "$SHA_FILE" \
               "${target_args[@]}" \
-              --title "morphofly-dsh $TAG" \
+              --title "wings-dsh $TAG" \
               --notes-file release-notes.md \
               ${{ inputs.prerelease && '--prerelease' || '' }}
           fi
