@@ -83,7 +83,7 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.__DSH_INSPECTOR__ = bootstrap
     const ctx = new Context()
     try {
-      await ctx.plugin({ apply }).await()
+      await ctx.use({ apply })
       const first = FakeWebSocket.sockets[0]!
       first.open()
       const opened = JSON.parse(first.sent[0]!) as { source: { sourceId: string; generation: string } }
@@ -110,8 +110,8 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     globalThis.__DSH_INSPECTOR__ = bootstrap
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const socket = FakeWebSocket.sockets[0]!
     expect(socket.url).toBe(bootstrap.endpoint)
     expect(socket.protocol).toBe(bootstrap.protocol)
@@ -191,8 +191,8 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     globalThis.__DSH_INSPECTOR__ = bootstrap
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const firstSocket = FakeWebSocket.sockets[0]!
     firstSocket.open()
     const firstOpen = JSON.parse(firstSocket.sent[0]!) as {
@@ -216,8 +216,8 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     globalThis.__DSH_INSPECTOR__ = bootstrap
     const firstContext = new Context()
-    const firstFiber = firstContext.plugin({ apply })
-    await firstFiber.await()
+    const firstFiber = firstContext.use({ apply })
+    await firstFiber
     const firstSocket = FakeWebSocket.sockets[0]!
     firstSocket.open()
     const firstOpen = JSON.parse(firstSocket.sent[0]!) as {
@@ -226,8 +226,8 @@ describe('experimental Inspector Client plugin', () => {
     await firstFiber.dispose()
 
     const secondContext = new Context()
-    const secondFiber = secondContext.plugin({ apply })
-    await secondFiber.await()
+    const secondFiber = secondContext.use({ apply })
+    await secondFiber
     const secondSocket = FakeWebSocket.sockets[1]!
     secondSocket.open()
     const secondOpen = JSON.parse(secondSocket.sent[0]!) as {
@@ -288,8 +288,8 @@ describe('experimental Inspector Client plugin', () => {
       throw new DOMException('storage disabled', 'SecurityError')
     })
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const socket = FakeWebSocket.sockets[0]!
     socket.open()
     const open = JSON.parse(socket.sent[0]!) as { source: { sourceId: string } }
@@ -302,8 +302,8 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     globalThis.__DSH_INSPECTOR__ = bootstrap
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const socket = FakeWebSocket.sockets[0]!
     socket.open()
     const open = JSON.parse(socket.sent[0]!) as {
@@ -357,8 +357,8 @@ describe('experimental Inspector Client plugin', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     globalThis.__DSH_INSPECTOR__ = { ...bootstrap, maxQueuedRecords: 1 }
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const socket = FakeWebSocket.sockets[0]!
 
     ctx.inspector.publish('client/first', { ordinal: 1 })
@@ -408,8 +408,8 @@ describe('experimental Inspector Client plugin', () => {
     })
 
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
-    await fiber.await()
+    const fiber = ctx.use({ apply })
+    await fiber
     const socket = FakeWebSocket.sockets[0]!
     socket.open()
     const open = JSON.parse(socket.sent[0]!) as {
@@ -477,8 +477,8 @@ describe('experimental Inspector Client plugin', () => {
     vi.stubGlobal('fetch', fetch)
     const ctx = new Context()
     try {
-      const fiber = ctx.plugin({ apply })
-      await fiber.await()
+      const fiber = ctx.use({ apply })
+      await fiber
       expect(ctx.get('inspector')).toBeDefined()
       expect(FakeWebSocket.sockets).toHaveLength(1)
       ctx.emit('connection/reset')
@@ -489,13 +489,84 @@ describe('experimental Inspector Client plugin', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('rereads the bootstrap after a transport close and moves to a restarted Worker', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    let current = bootstrap
+    const fetch = vi.fn(async () => Response.json(current))
+    vi.stubGlobal('fetch', fetch)
+    const ctx = new Context()
+    try {
+      await ctx.use({ apply })
+      const first = FakeWebSocket.sockets[0]!
+      // The Worker restarted with the same address; the old token is rejected on every reconnect.
+      first.close()
+      await vi.waitFor(() => { expect(fetch).toHaveBeenCalledTimes(2) })
+      current = { ...bootstrap, protocol: 'dsh-inspector-v0-restarted-worker' }
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets.length).toBeGreaterThan(1) })
+      FakeWebSocket.sockets.at(-1)!.close()
+      await vi.waitFor(() => {
+        expect(FakeWebSocket.sockets.at(-1)!.protocol).toBe('dsh-inspector-v0-restarted-worker')
+      })
+      expect(FakeWebSocket.sockets.filter(socket => socket.protocol === bootstrap.protocol)
+        .every(socket => socket.readyState === FakeWebSocket.CLOSED)).toBe(true)
+      expect(ctx.get('inspector')).toBeDefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('shares one bootstrap read among closes during a slow read and keeps an unchanged source', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    const reads: Array<() => void> = []
+    const fetch = vi.fn(async () => {
+      if (fetch.mock.calls.length > 1) await new Promise<void>((resolve) => { reads.push(resolve) })
+      return Response.json(bootstrap)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const ctx = new Context()
+    try {
+      await ctx.use({ apply })
+      FakeWebSocket.sockets[0]!.close()
+      await vi.waitFor(() => { expect(fetch).toHaveBeenCalledTimes(2) })
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(2) })
+      FakeWebSocket.sockets[1]!.close()
+      reads.splice(0).forEach((resolve) => { resolve() })
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets).toHaveLength(3) })
+      expect(fetch).toHaveBeenCalledTimes(2)
+      // A close after the shared read settled reads the bootstrap again.
+      FakeWebSocket.sockets[2]!.close()
+      await vi.waitFor(() => { expect(fetch).toHaveBeenCalledTimes(3) })
+      reads.splice(0).forEach((resolve) => { resolve() })
+      expect(FakeWebSocket.sockets.every(socket => socket.protocol === bootstrap.protocol)).toBe(true)
+      expect(ctx.get('inspector')).toBeDefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('rereads the bootstrap silently while the Host is unreachable', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    let reachable = true
+    const fetch = vi.fn(async () => {
+      if (!reachable) throw new TypeError('network unavailable')
+      return Response.json(bootstrap)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const ctx = new Context()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    try {
+      await ctx.use({ apply })
+      reachable = false
+      FakeWebSocket.sockets[0]!.close()
+      await vi.waitFor(() => { expect(fetch).toHaveBeenCalledTimes(2) })
+      await vi.waitFor(() => { expect(FakeWebSocket.sockets.length).toBeGreaterThan(1) })
+      expect(warn).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('retries a missing bootstrap and replaces a source after the Host generation changes', async () => {
     vi.stubGlobal('WebSocket', FakeWebSocket)
     let response = new Response(null, { status: 503 })
     vi.stubGlobal('fetch', vi.fn(async () => response))
     const ctx = new Context()
     try {
-      await ctx.plugin({ apply }).await()
+      await ctx.use({ apply })
       expect(ctx.get('inspector')).toBeUndefined()
       response = Response.json(bootstrap)
       ctx.emit('connection/reset')
@@ -518,8 +589,8 @@ describe('experimental Inspector Client plugin', () => {
     vi.stubGlobal('fetch', fetch)
     const ctx = new Context()
     try {
-      const fiber = ctx.plugin({ apply })
-      await fiber.await()
+      const fiber = ctx.use({ apply })
+      await fiber
       ctx.emit('connection/reset')
       await vi.waitFor(() => { expect(fetch).toHaveBeenCalledOnce() })
       const disposed = fiber.dispose()
@@ -543,8 +614,8 @@ describe('experimental Inspector Client plugin', () => {
       cordis: { getTree: () => Promise.reject(new Error('unused test service')) },
     })
 
-    const fiber = ctx.plugin({ apply })
-    await expect(fiber.await()).rejects.toThrow('service "inspector" has been registered')
+    const fiber = ctx.use({ apply })
+    await expect(fiber).rejects.toThrow('service "inspector" has been registered')
     expect(FakeWebSocket.sockets).toHaveLength(1)
     expect(FakeWebSocket.sockets[0]?.readyState).toBe(FakeWebSocket.CLOSED)
     await fiber.dispose()
@@ -558,7 +629,7 @@ describe('experimental Inspector Client plugin', () => {
     const ctx = new Context()
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     try {
-      await ctx.plugin({ apply }).await()
+      await ctx.use({ apply })
       expect(warn).toHaveBeenCalledOnce()
       expect(ctx.get('inspector')).toBeUndefined()
       ctx.emit('connection/reset')
@@ -575,7 +646,7 @@ describe('experimental Inspector Client plugin', () => {
     else vi.stubGlobal('fetch', vi.fn(async () => Response.json(null)))
     const ctx = new Context()
     try {
-      await expect(ctx.plugin({ apply }).await()).rejects.toThrow()
+      await expect(ctx.use({ apply })).rejects.toThrow()
       expect(FakeWebSocket.sockets).toHaveLength(0)
       expect(ctx.get('inspector')).toBeUndefined()
     } finally { await ctx.fiber.dispose() }
@@ -586,7 +657,7 @@ describe('experimental Inspector Client plugin', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('network unavailable')).mockResolvedValue(Response.json(bootstrap)))
     const ctx = new Context()
     try {
-      await ctx.plugin({ apply }).await()
+      await ctx.use({ apply })
       expect(ctx.get('inspector')).toBeUndefined()
       ctx.emit('connection/reset')
       await vi.waitFor(() => { expect(ctx.get('inspector')).toBeDefined() })
@@ -605,9 +676,9 @@ describe('experimental Inspector Client plugin', () => {
     vi.stubGlobal('fetch', fetch)
     const ctx = new Context()
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    const fiber = ctx.plugin({ apply })
+    const fiber = ctx.use({ apply })
     try {
-      await fiber.await()
+      await fiber
       ctx.emit('connection/reset')
       await vi.waitFor(() => { expect(fetch).toHaveBeenCalledOnce() })
       const disposed = fiber.dispose()
@@ -630,13 +701,13 @@ describe('experimental Inspector Client plugin', () => {
     const released = Promise.withResolvers<undefined>()
     const ctx = new Context()
     try {
-      await ctx.plugin({ apply }).await()
-      await ctx.plugin({ inject: ['inspector'], apply(child) {
+      await ctx.use({ apply })
+      await ctx.use({ inject: ['inspector'], apply(child) {
         child.effect(() => async () => {
           started.resolve(undefined)
           await released.promise
         })
-      } }).await()
+      } })
       ctx.emit('connection/reset')
       await started.promise
       expect(claimed).toHaveBeenCalledTimes(1)

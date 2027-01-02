@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import {
@@ -86,13 +87,14 @@ function request(text = 'p', signal = new AbortController().signal, agentOptions
 /** Mount the SDK backend pointed at the fake runtime, scripted by `fakeEnv`. */
 async function setup(fakeEnv: Record<string, string> = {}, config: Partial<sdk.Config> = {}) {
   const ctx = new Context()
-  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
   await mountWorkingDirectoryFixture(ctx)
-  await ctx.plugin(SubagentRuntime)
+  await ctx.use(SubagentRuntime)
   // The Config type models the post-validation shape, so the default registry
   // name is stated here; the Loader-composition fixture omits providerName and
   // exercises the schemastery default end to end.
-  await ctx.plugin(sdk, {
+  await ctx.use(sdk, {
     providerName: 'dsh-sdk',
     profile: 'sdk',
     patches: [],
@@ -840,10 +842,11 @@ describe('dsh-subagent-dsh-sdk provider', () => {
 
   it('registers under the configured provider name and unregisters on fiber dispose (HMR safety)', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
-    const fiber = await ctx.plugin(sdk, {
+    await ctx.use(SubagentRuntime)
+    const fiber = ctx.use(sdk, {
       providerName: 'sdk-hmr',
       profile: 'sdk',
       patches: [],
@@ -852,12 +855,12 @@ describe('dsh-subagent-dsh-sdk provider', () => {
       model: 'm',
       env: {},
     })
+    await fiber
     expect(ctx.subagents.getProvider('sdk-hmr')?.name).toBe('sdk-hmr')
     expect(ctx.subagents.getProvider('sdk-hmr')?.inheritsParentContext).toBe(false)
     expect(ctx.subagents.getProvider('sdk-hmr')?.capabilities).toEqual({
       agentOptions: true,
       agentPreset: false,
-      outputSchema: false,
       depthLimit: false,
     })
     await fiber.dispose()
@@ -867,22 +870,24 @@ describe('dsh-subagent-dsh-sdk provider', () => {
 
   it('rejects non-positive timing bounds at load', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     await mountWorkingDirectoryFixture(ctx)
-    await ctx.plugin(SubagentRuntime)
+    await ctx.use(SubagentRuntime)
     const base = { providerName: 'sdk', profile: 'sdk', patches: [], dshHome: process.cwd(), provider: 'p', model: 'm', env: {} }
-    await expect(ctx.plugin(sdk, { ...base, shutdownTimeoutMs: 0 })).rejects.toThrow('shutdownTimeoutMs must be a positive finite number')
-    await expect(ctx.plugin(sdk, { ...base, disposeEofGraceMs: -1 })).rejects.toThrow('disposeEofGraceMs must be a positive finite number')
-    await expect(ctx.plugin(sdk, { ...base, disposeGraceMs: Number.NaN })).rejects.toThrow('disposeGraceMs must be a positive finite number')
+    await expect(ctx.use(sdk, { ...base, shutdownTimeoutMs: 0 })).rejects.toThrow('shutdownTimeoutMs must be a positive finite number')
+    await expect(ctx.use(sdk, { ...base, disposeEofGraceMs: -1 })).rejects.toThrow('disposeEofGraceMs must be a positive finite number')
+    await expect(ctx.use(sdk, { ...base, disposeGraceMs: Number.NaN })).rejects.toThrow('disposeGraceMs must be a positive finite number')
     await ctx.fiber.dispose()
   })
 
   it('requires an explicit absolute Harness home for nested dsh runtimes', async () => {
     const ctx = new Context()
     await mountWorkingDirectoryFixture(ctx)
-    if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SubagentRuntime)
-    await expect(ctx.plugin(sdk, {
+    await ctx.use(PersistedSessionDataService)
+    if (ctx.get('sessionProjections') === undefined) await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SubagentRuntime)
+    await expect(ctx.use(sdk, {
       providerName: 'sdk',
       profile: 'sdk',
       patches: [],
@@ -901,9 +906,10 @@ describe('dsh-subagent-dsh-sdk provider', () => {
   ])('rejects an invalid $field at load', async ({ field, override }) => {
     const ctx = new Context()
     await mountWorkingDirectoryFixture(ctx)
-    if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SubagentRuntime)
-    await expect(ctx.plugin(sdk, {
+    await ctx.use(PersistedSessionDataService)
+    if (ctx.get('sessionProjections') === undefined) await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SubagentRuntime)
+    await expect(ctx.use(sdk, {
       providerName: 'sdk',
       profile: 'sdk',
       patches: [],
@@ -920,10 +926,11 @@ describe('dsh-subagent-dsh-sdk provider', () => {
     'rejects invalid maxTokens %s at load',
     async (maxTokens) => {
       const ctx = new Context()
-      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
       await mountWorkingDirectoryFixture(ctx)
-      await ctx.plugin(SubagentRuntime)
-      await expect(ctx.plugin(sdk, {
+      await ctx.use(SubagentRuntime)
+      await expect(ctx.use(sdk, {
         providerName: 'sdk',
         profile: 'sdk',
         patches: [],
@@ -941,9 +948,10 @@ describe('dsh-subagent-dsh-sdk provider', () => {
     'defensively rejects invalid maxTokens %s when apply is called directly',
     async (maxTokens) => {
       const ctx = new Context()
-      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
       await mountWorkingDirectoryFixture(ctx)
-      await ctx.plugin(SubagentRuntime)
+      await ctx.use(SubagentRuntime)
       expect(() => { sdk.apply(ctx, {
         providerName: 'sdk',
         profile: 'sdk',

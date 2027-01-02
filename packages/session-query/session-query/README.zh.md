@@ -59,14 +59,11 @@ kind: "package-reference"
 |---|---|---|
 | `readWindowMax` | `50` | `readEvent` 接受的 `before`/`after` 原始事件数上限 |
 | `persistedReadConcurrency` | `4` | 一次批量标题读取中的并发持久化日志读取数 |
-| `preparedSessionCacheSize` | `5` | 为跨 `observeSession` 读取复用而保留的冷 prepared-Session 观察数 |
-| `preparedSessionCacheBytes` | `128 MiB` | 缓存中的冷观察可保留的估算堆字节；按最久未用淘汰直到估算总量装下，被租约钉住的条目计入但不淘汰（`0` 关闭字节上限） |
-| `coldOpenHeapShare` | `0.5` | 单次冷打开可估算占用的空闲 V8 堆比例；估算超出即用 `SESSION_QUERY_SESSION_TOO_LARGE` 拒绝（`0` 关闭护栏） |
-| `coldOpenHeapMultiplier` | `8` | 每存储产物字节对应的估算堆字节；只有报告 `sizeBytes` 的后端才能被定价 |
+| `preparedSessionCacheSize` | `5` | 为跨 `observeSession` 读取复用而保留的冷数据观察数 |
 
 ### 失败与恢复
 
-失败带有稳定的 `SessionQueryError.code` 类型。你会遇到的包括：id 不存在时 `SESSION_QUERY_SESSION_NOT_FOUND`；同一会话的实时与持久化观察在不可变 header 上不一致时 `SESSION_QUERY_SOURCE_CONFLICT`；已挂载持久化不可读时 `SESSION_QUERY_PERSISTENCE_FAILED`；持久化记录未通过 Session 校验，或实时或 prepared 观察的投影计算失败时 `SESSION_QUERY_CORRUPT_SESSION`；加载的日志破坏表层约定时 `SESSION_QUERY_INVALID_SURFACE`；冷打开的估算超过配置的空闲堆份额时 `SESSION_QUERY_SESSION_TOO_LARGE`，该拒绝发生在打开存储日志之前，因此不会物化任何内容；份额按每一条物化路径计价——点观察、corpus 读取与搜索索引构建——并用在途预留让并发打开共同消耗它，而不是各自按同一份空闲堆通过。投影失败会将原始错误保留为 `cause`。针对已知实时会话的读取从不查询持久化，因此后端故障不会让当前内存历史变得不可读。
+失败带有稳定的 `SessionQueryError.code` 类型。你会遇到的包括：id 不存在时 `SESSION_QUERY_SESSION_NOT_FOUND`；同一会话的实时与持久化观察在不可变 header 上不一致时 `SESSION_QUERY_SOURCE_CONFLICT`；已挂载持久化不可读时 `SESSION_QUERY_PERSISTENCE_FAILED`；持久化记录未通过 Session 校验，或实时或 prepared 观察的投影计算失败时 `SESSION_QUERY_CORRUPT_SESSION`；加载的日志破坏表层约定时 `SESSION_QUERY_INVALID_SURFACE`。投影失败会将原始错误保留为 `cause`。针对已知实时会话的读取从不查询持久化，因此后端故障不会让当前内存历史变得不可读。
 
 -----
 
@@ -83,9 +80,9 @@ kind: "package-reference"
 本服务建立在一个分离与三项承诺之上：
 
 - **实时优先的逻辑语料库。** 每次读取都解析一个一致的观察：实时 `ctx.sessions` 优先，可选的 `ctx.sessionPersistence` 补充其余部分，冲突的不可变 header 宁可失败也不合并。
-- **脱离存储的结果。** 所有返回的 header、事件与记录都是克隆；不暴露实时状态，也不保留订阅。
+- **脱离存储的查询结果。** 查询记录克隆 header 与事件。保留的观察则暴露不可变截面与只读数据；实时数据可以推进到截面之后。
 - **精确读取具体，搜索抽象。** 读取、过滤与追踪在此只实现一次；两个全文方法是由后端拥有的唯一抽象表面。
-- **一次规范的表层折叠。** `listEvents`、`readSurface` 与 `traceEvent` 使用同一个 `dsh-session` 折叠校验整个日志，因此搜索与追踪和模型历史推导一致。
+- **一次规范的表层折叠。** `listEvents`、`readSurface` 与 `traceEvent` 使用同一个 `dsh-session-store` 折叠校验整个日志，因此搜索与追踪和模型历史推导一致。
 
 决策历史记录在[统一服务决策](../../../.agents/notes/archived/architecture/2026-07-23-unified-session-query-service.md)、[追踪笔记](../../../.agents/notes/archived/feature/2026-07-13-session-query-tracing.md)与 [SQLite 提供方笔记](../../../.agents/notes/archived/feature/2026-07-10-sqlite-session-query-provider.md)中。
 
@@ -95,7 +92,7 @@ kind: "package-reference"
 |---|---|
 | [`src/index.ts`](src/index.ts) | 服务定义：抽象 `SessionQueryEngine`、具体读取、配置校验 |
 | [`src/corpus.ts`](src/corpus.ts) | 实时优先的语料库解析、可选持久化绑定、批量投影 |
-| [`src/observation.ts`](src/observation.ts) | 实时优先的定点观察，带按修订键控的有界 prepared-Session 缓存 |
+| [`src/observation.ts`](src/observation.ts) | 实时优先的定点观察，带按修订键控、缓存只读冷数据的有界缓存 |
 | [`src/list-metadata.ts`](src/list-metadata.ts) | Session 列表空白状态与人工提示词活动时间投影定义 |
 | [`src/cold-read.ts`](src/cold-read.ts) | 基于句柄的冷日志读取，附内存中的中断轮次闭合事件 |
 | [`src/types.ts`](src/types.ts) | 公共记录、过滤器、请求与分页类型 |
@@ -117,13 +114,17 @@ kind: "package-reference"
 
 ### 观察缓存
 
-`observeSession` 不经过列表预检直接构建定点观察。实时观察以当前日志长度固定 cut，并在首次读取时才物化 `events`，因此只需要 header、cursor 或 projection 的消费者永远不会复制日志；日志只会追加，所以延后的首次读取得到的仍然正好是该前缀。冷路径先对存储会话执行 `stat`，再查询自有的有界缓存，缓存键为持久化实例加 `stat` 修订：修订未变则复用已恢复的未发布 Session，不再重读日志；修订变化或持久化实例被替换则经句柄 seam 重新加载并替换条目。缓存保留 `preparedSessionCacheSize` 个条目并按最久未用淘汰，同时受 `preparedSessionCacheBytes` 的估算堆字节上限约束，被活跃观察租约钉住的条目从不被淘汰；读取中途转为实时的会话会重试实时路径。缓存未命中而要加载存储日志之前，读取器先用 `stat().sizeBytes` 为其定价，若估算会超过空闲 V8 堆的 `coldOpenHeapShare` 就拒绝该次冷打开，并在消息中给出存储大小、估算值与空闲堆。
+`observeSession` 不经过列表预检直接构建定点观察。实时观察以当前日志长度固定 cut，并在首次读取时才物化 `events`，因此只需要 header、cursor 或 projection 的消费者永远不会复制日志；日志只会追加，所以延后的首次读取得到的仍然正好是该前缀。冷路径先对存储会话执行 `stat`，再查询自有的有界缓存，缓存键为持久化实例加 `stat` 修订：修订未变则复用已打开的只读数据，不再重读日志；修订变化或持久化实例被替换则经 `ctx.sessionData.open(id, { mode: 'read' })` 重新打开日志并替换条目。未挂载 `sessionData` 提供方时，冷观察以 `SESSION_QUERY_PERSISTENCE_FAILED` 失败。缓存保留 `preparedSessionCacheSize` 个条目并按最久未用淘汰，被活跃观察租约钉住的条目从不被淘汰；读取中途转为实时的会话会重试实时路径。
 
-冷 `SessionObservation` 通过 `persistedEventCount` 区分 `events` 中已存储的前缀与内存中补出的中断轮次修复事件。fork 调用方将这些修复事件保留在孩子的后缀中。实时观察不带该字段，因为实时 log 没有读取时补出的修复。
+冷 `SessionObservation` 通过 `persistedEventCount` 区分 `events` 中已存储的前缀与内存中补出的中断轮次修复事件。fork 在该计数之下选切点：`ReadonlySessionData.fork` 拒绝位于或超过它的切点，因此子 Session 不会继承这些修复事件。实时观察不带该字段，因为实时 log 没有读取时补出的修复。
+
+每个观察都以 `data` 暴露一个 `ReadonlySessionData`：冷数据反映观察到的日志，live 数据是 Session 的转发视图，可以越过 `cursor` 继续前进。观察的 events、cursor、revision、已存储事件计数与投影基线保持固定。任何数据都可以用 `observation.data.getState(key)` 按 key 读取其 `sessionData` 服务上登记的状态；已登记的投影通过 `sessionProjections.getProjections(observation.data, keys?)` 或登记句柄读取。
+
+冷观察从不构造 `Session`，也不追加恢复标记。`projectionMode: 'all'` 时，它通过 `sessionProjections.getProjections(data)` 同步读取所有已登记单元；读模式打开已在投影缓存持有匹配记录时从其行恢复了单元状态；投影失败会拒绝该观察。`projectionMode: 'none'` 时，观察不操作投影状态。每份观察租约都应在读取结束后释放。
 
 ### 读取与追踪
 
-`readSession` 通过 `Session.create` 回放日志，复用恢复的校验。`readSurface`、`listEvents` 与 `traceEvent` 共用一次 `foldSurface` 遍历，把事件分类为 `current`、`shadowed` 或 `log-only`，并校验从零开始且连续的 seq、表层标记的适用性以及替换或引用完整性；任何违规都以 `SESSION_QUERY_INVALID_SURFACE` 失败。追踪是一次性的：会话血缘只读取一次语料库并确定性遍历父级与后代树；事件追踪沿位置替换者跟进到最终节点，同时保持被引用源事件链接不传递。
+`readSession` 使用 `dsh-session-store` 的 `validateSessionLog` 校验日志。`readSurface`、`listEvents` 与 `traceEvent` 共用一次 `foldSurface` 遍历，把事件分类为 `current`、`shadowed` 或 `log-only`，并校验从零开始且连续的 seq、表层标记的适用性以及替换或引用完整性；任何违规都以 `SESSION_QUERY_INVALID_SURFACE` 失败。追踪是一次性的：会话血缘只读取一次语料库并确定性遍历父级与后代树；事件追踪沿位置替换者跟进到最终节点，同时保持被引用源事件链接不传递。
 
 </details>
 
@@ -161,7 +162,6 @@ kind: "package-reference"
 - **无调用方授权**——这是上下文范围内的可信基础设施；模型工具或 UI 必须限制调用方可检查的会话。
 - **无提供方协调器或回退**——服务在搜索上是抽象的，组合必须挂载具体后端；没有搜索提供方注册表或回退实现。
 - **精确读取回放整个日志**——`readSession`、`readSurface`、`filterEvents` 与事件追踪会加载并校验完整逻辑日志，因此非常大的历史每次调用都要付出完整检查；`listSessions` 保持轻量。
-- **冷打开护栏是估算，且只给 `observeSession` 定价**——它按 `coldOpenHeapMultiplier` 把存储产物折算成堆、并对比读取时刻的空闲堆；不报告 `sizeBytes` 的后端无法被定价，估算偏低时仍会物化日志，下面的精确读取路径仍会不加定价地重放整份日志，因此护栏收窄的是其中一种失败模式而不是消除它。
 - **字面文本扫描，而非全文搜索**——`text` 过滤器用正则表达式扫描提取出的文档且不提供排名；带排名的搜索需要挂载后端。
 
 <a id="dev-note"></a>

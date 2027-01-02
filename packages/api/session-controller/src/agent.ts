@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -116,6 +116,8 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 
 /** Owns every operation that may create, resume, or configure a Web Agent. */
 export class ApiSessionAgentController {
+  /** Disposers of the Agents this controller created, resumed, or forked, keyed by Session. */
+  private readonly handles = new Map<SessionId, AgentHandle>()
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
@@ -134,6 +136,9 @@ export class ApiSessionAgentController {
    */
   initialize(): void {
     const ctx = this.ctx
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (this.handles.get(agent.id)?.agent === agent) this.handles.delete(agent.id)
+    })
     ctx.typert.lookups.configure('agent', async (sessionId: SessionId) => {
       const found = await this.resolveAgent(sessionId)
       if ('error' in found) throw found.error
@@ -261,13 +266,57 @@ export class ApiSessionAgentController {
    * @returns the reused or created Session and the preset it ran when this request finished.
    * @throws ApiSessionCwdConflict when the named Session belongs to another directory.
    * @throws ApiSessionSubagentOwnership when subagent routing owns the named Session.
-   * @throws RemoteError `agent-preset/not-found` or `agent-preset/invalid` for the requested or default preset.
+   * @throws RemoteError `agent-preset/no-default` when a preset is required but none was selected or configured,
+   * or `agent-preset/not-found` or `agent-preset/invalid` for an unavailable preset.
    * @throws ApiSessionPresetConflict when no roster is composed and the request names a preset for a reused Session.
    */
   async createSession(request: ApiSessionCreateRequest): Promise<ApiSessionCreated> {
     const named = request.sessionId
-    if (named === undefined) return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset)))
+    if (named === undefined) return this.createMinted(request.cwd, await this.composeAgent(request.agentPreset))
     return this.inOrder(named, async () => this.created(await this.claim(named, request)))
+  }
+
+  /**
+   * Keep the disposer of an Agent this controller published, so a Session
+   * deletion can release it.
+   * @param handle - the owned Agent and its disposer.
+   * @returns the handle's Agent.
+   */
+  retain(handle: AgentHandle): Agent {
+    this.handles.set(handle.agent.id, handle)
+    this.idleRelease.track(handle)
+    return handle.agent
+  }
+
+  /**
+   * Release the Agents this controller holds for stopped Sessions. Waits
+   * for creations and resumes of those Sessions that are in flight, forgets the
+   * handles, and disposes each Agent, which stops its turn, cancels its owned
+   * background work, and closes its write handle.
+   * @param sessionIds - the stopped Sessions.
+   * @returns resolution once every held Agent is disposed.
+   * @throws {AggregateError} naming the disposal failures; every Agent is still disposed.
+   */
+  async release(sessionIds: readonly SessionId[]): Promise<void> {
+    await Promise.allSettled(sessionIds.flatMap(id => [this.claims.get(id), this.resumes.get(id)]
+      .filter(pending => pending !== undefined)))
+    const targets: AgentHandle[] = []
+    for (const id of sessionIds) {
+      const handle = this.handles.get(id)
+      if (handle === undefined) continue
+      this.handles.delete(id)
+      targets.push(handle)
+    }
+    if (targets.length === 0) return
+    const failures: unknown[] = []
+    for (const result of await Promise.allSettled(targets.map(handle => handle.dispose()))) {
+      if (result.status === 'rejected') failures.push(result.reason)
+    }
+    if (failures.length > 0) {
+      throw /* plain-error: Groups independent release failures; the Workspace registry logs them. */ new AggregateError(
+        failures, `releasing the Agents of session(s) ${sessionIds.join(', ')} failed`,
+      )
+    }
   }
 
   /**
@@ -348,16 +397,21 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    const handle = await this.ctx.agents.resume({
+    return this.retain(await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })
-    this.idleRelease.track(handle)
-    return handle.agent
+    }))
   }
 
-  private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
+  /**
+   * Run one operation against a Session id after that id's earlier claims settle, so a stop's `release()`
+   * waits for every in-flight creation and resume of the id it deletes.
+   * @param sessionId - Session identity whose operations serialize.
+   * @param operation - work admitted after earlier claims of the same id settle.
+   * @returns the operation result.
+   */
+  async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
     const result = (this.claims.get(sessionId) ?? Promise.resolve()).then(operation)
     const settled = result.then(() => undefined, () => undefined)
     this.claims.set(sessionId, settled)
@@ -382,7 +436,7 @@ export class ApiSessionAgentController {
         throw new ApiSessionCwdConflict(live.id, request.cwd, live.session.header.cwd)
       }
       const composition = await this.composeAgent(request.agentPreset)
-      return await this.reuseLive(live, request, composition) ?? this.createMinted(request.cwd, composition)
+      return await this.reuseLive(live, request, composition) ?? (await this.createMinted(request.cwd, composition)).agent
     }
     let observation: SessionObservation
     try {
@@ -400,25 +454,24 @@ export class ApiSessionAgentController {
       if (!await this.namesDirectory(observed.header.cwd, request.cwd)) {
         throw new ApiSessionCwdConflict(sessionId, request.cwd, observed.header.cwd)
       }
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       reusable = request.reusable(sessionId) && !observed.events.some(event => event.type === 'turn/start')
     }
     const composition = await this.composeAgent(request.agentPreset)
-    if (!reusable) return this.createMinted(request.cwd, composition)
+    if (!reusable) return (await this.createMinted(request.cwd, composition)).agent
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      const handle = await this.ctx.agents.resume({
+      return this.retain(await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })
-      this.idleRelease.track(handle)
-      return handle.agent
+      }))
     } catch (error: unknown) {
-      if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
+      if (error instanceof ApiSessionStartedSinceObserved) return (await this.createMinted(request.cwd, composition)).agent
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
       // Another resume in this process may hold the writer for the Agent it published.
       return this.ctx.agents.get(sessionId) === undefined
-        ? this.createMinted(request.cwd, composition)
+        ? (await this.createMinted(request.cwd, composition)).agent
         : this.claim(sessionId, request)
     }
   }
@@ -457,7 +510,7 @@ export class ApiSessionAgentController {
     }
   }
 
-  /** Whether no turn has started, by the predicate the preset registry's `select` enforces. */
+  /** Whether no turn has started or is running. */
   private isBlank(session: Session): boolean {
     const boundary = this.ctx.agents.turnBoundaryOf(session)
     return boundary.openTurnStartSeq === null && boundary.lastTurn === 0
@@ -473,8 +526,11 @@ export class ApiSessionAgentController {
     return { agent, agentPreset: this.presetForSession(agent.session) }
   }
 
-  private createMinted(cwd: string, composition: ApiSessionComposition): Promise<Agent> {
-    return this.createAgent(brandString<SessionId>(`session-${randomUUID()}`), cwd, composition)
+  private createMinted(cwd: string, composition: ApiSessionComposition): Promise<ApiSessionCreated> {
+    const sessionId = brandString<SessionId>(`session-${randomUUID()}`)
+    // The Session is published before its Agent is retained, so a client can delete it in between; claiming the id
+    // first is what lets release() wait for this creation instead of skipping it.
+    return this.inOrder(sessionId, async () => this.created(await this.createAgent(sessionId, cwd, composition)))
   }
 
   /**
@@ -496,7 +552,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return await this.createTrackedAgent({
+    return this.retain(await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       meta: {
@@ -504,7 +560,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })
+    }))
   }
 
   /** The canonical spelling of a project directory, which new headers record; see SessionHeader.cwd. */
@@ -521,7 +577,11 @@ export class ApiSessionAgentController {
     return recorded === requested || (recorded !== undefined && recorded === await this.canonical(requested))
   }
 
-  private agentOptions(): AgentOptions {
+  /**
+   * Agent options every Agent this controller creates or resumes receives.
+   * @returns options whose provider, model, and reasoning effort are read from the default selection on each access.
+   */
+  agentOptions(): AgentOptions {
     const defaults = this.ctx.agentDefaultModel
     // A Session that records no selection or request follows default changes.
     return {

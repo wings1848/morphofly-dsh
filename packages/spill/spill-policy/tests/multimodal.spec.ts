@@ -1,14 +1,14 @@
 /** MCP admission, token retention, recovery files, and PTC forwarding together. */
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { executeToolFixture, executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcToolExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUnpublishedSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore from '@deepseek-ai/dsh-attachment'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
@@ -20,7 +20,8 @@ import type { GenerateOptions, StreamChunk, ImageBlock, LlmImageRequestPricing, 
 import { deepSeekImageTokens } from '@deepseek-ai/dsh-llm-deepseek'
 import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -76,27 +77,31 @@ async function setup(content: JsonValue[], maxInlineTokens: number, mode: 'nativ
   onTestFinished(async () => {
     try { await ctx.fiber.dispose() } finally { await rm(root, { recursive: true, force: true }) }
   })
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(mode === 'ptc' ? PtcToolExecutor : NativeToolExecutor)
-  const fsFiber = await ctx.plugin(FileSystem, { cwd: root })
-  await ctx.plugin(TestAttachments, root)
-  await ctx.plugin(LocalSpillStore, { root: join(root, 'spill'), cleanupPeriodDays: 0 })
-  await ctx.plugin(LlmRuntime)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  const registry = ctx.use(mode === 'ptc' ? PtcToolRegistry : NativeToolRegistry)
+  // The PTC registry activates once the test mounts its runtime; the test awaits it then.
+  if (mode === 'native') await registry
+  const fsFiber = ctx.use(FileSystem, { cwd: root })
+  await fsFiber
+  await ctx.use(TestAttachments, root)
+  await ctx.use(LocalSpillStore, { root: join(root, 'spill'), cleanupPeriodDays: 0 })
+  await ctx.use(LlmRuntime)
   ctx.llm.registerAdapter(['vision'], new VisionAdapter())
-  await ctx.plugin(SpillPolicy, { maxInlineTokens })
+  await ctx.use(SpillPolicy, { maxInlineTokens })
   ctx.tools.register(createMcpToolDefinition(ctx, {
     name: 'inspect', rawName: 'inspect', description: 'Return text and screenshots',
     inputSchema: { type: 'object' }, call: async () => ({ content }),
   }))
-  const session = Session.create(brandString<SessionId>('mixed-spill'))
+  const session: SessionInterface = await createUnpublishedSession(ctx, { id: brandString<SessionId>('mixed-spill') })
   const agent = { ctx, session, options: { provider: 'vision', model: 'vision' } } as Agent
   const execute = (name = 'inspect') => executeModelToolFixture(ctx, {
     signal: new AbortController().signal, callId: brandString<ToolCallId>('mixed-call'), name,
     arguments: name === 'run_code' ? { code: 'return await tools.inspect({})', description: 'Inspect a window' } : {}, agent,
   })
-  return { ctx, execute, session, fsFiber }
+  return { ctx, execute, session, fsFiber, registry }
 }
 
 const image = (): JsonValue => ({ type: 'image', data: PNG.toString('base64'), mimeType: 'image/png' })
@@ -193,7 +198,7 @@ describe('multimodal spill', () => {
 
   it.each([false, true])('forwards omitted-image recovery only for successful PTC results (failure: %s)', async (failure) => {
     const original = [text('A'.repeat(4000)), image(), text('C'.repeat(4000))]
-    const { ctx, execute, session } = await setup(original, 200, 'ptc')
+    const { ctx, execute, session, registry } = await setup(original, 200, 'ptc')
     if (failure) {
       const attachment = await ctx.attachments.saveImage({ data: PNG, mediaType: 'image/png' })
       ctx.on('tools/execute', async (exec, next) => {
@@ -224,7 +229,8 @@ describe('multimodal spill', () => {
         return { output: [], value: 'complete' }
       }
     }
-    await ctx.plugin(BindingRuntime)
+    await ctx.use(BindingRuntime)
+    await registry
     const result = await execute('run_code')
     expect(result.isError).toBe(false)
     if (failure) {

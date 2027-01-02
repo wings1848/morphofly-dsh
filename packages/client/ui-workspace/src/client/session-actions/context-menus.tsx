@@ -3,15 +3,16 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
 import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { MenuContribution, ContextMenuTargetMap } from '@deepseek-ai/dsh-client-ui-context-menu/client'
+import type { MenuAction, MenuContribution, ContextMenuTargetMap } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {
-  ArchiveSessionInjected, ForkSessionInjected, PinSessionInjected, RenameSessionInjected, SessionIdInjected,
+  ArchiveSessionInjected, DeleteSessionInjected, ForkSessionInjected, PinSessionInjected, RenameSessionInjected,
+  SessionIdInjected,
 } from '../contract/slots.ts'
 
 type Actions = Omit<PinSessionInjected & ArchiveSessionInjected, 'hooks'>
-  & ForkSessionInjected & RenameSessionInjected & SessionIdInjected
+  & ForkSessionInjected & RenameSessionInjected & SessionIdInjected & DeleteSessionInjected
   & { readonly markSession: (sessionId: SessionId, unread: boolean) => void }
 
 /**
@@ -69,10 +70,15 @@ export function registerSessionMenus(ctx: Context, actions: Actions): void {
     id: 'fork', label: t('menu.fork'), icon: { key: 'workspace.fork' }, commandId: 'session.fork' as ShortcutCommandId,
     run: () => { actions.forkSession(target.sessionId) },
   }] : [])
-  register('id', 450, [], target => [{
-    id: 'copy', label: t('menu.sessionId'), icon: { key: 'workspace.copy' }, separatorBefore: true,
-    run: () => actions.copySessionId(target.sessionId),
-  }])
+  const copyId = (sessionId: SessionId, separatorBefore: boolean): MenuAction => ({
+    id: 'copy', label: t('menu.sessionId'), icon: { key: 'workspace.copy' }, separatorBefore,
+    run: () => actions.copySessionId(sessionId),
+  })
+  register('id', 450, [], target => [copyId(target.sessionId, true)])
+  ctx.effect(() => ctx.contextMenus.register({
+    id: 'session.id', target: 'sessionHeader', order: 200, observe: () => [ctx.locale],
+    resolve: ({ sessionId }) => [copyId(sessionId, false)],
+  }), 'ui-workspace: header id menu')
   register('archive', 600, ['workspace/archiveSession', 'workspace/unarchiveSession'], (target) => {
     const restoring = archived(target)
     if (!allowed(target, restoring ? 'workspace/unarchiveSession' : 'workspace/archiveSession')) return []
@@ -81,6 +87,14 @@ export function registerSessionMenus(ctx: Context, actions: Actions): void {
       icon: { key: restoring ? 'workspace.unarchive' : 'workspace.archive' }, separatorBefore: true, afterContent: true,
       ...restoring ? {} : { commandId: 'session.archive' as ShortcutCommandId },
       run: () => { (restoring ? actions.unarchiveSession : actions.archiveSession)(target.sessionId) },
+    }]
+  })
+  // Same group as archive, after it; offered only where the Host's Session storage supports deletion.
+  register('delete', 700, ['workspace/deleteSession'], (target) => {
+    if (!ctx.workspaces.list.getSnapshot().capabilities.sessionDelete || !allowed(target, 'workspace/deleteSession')) return []
+    return [{
+      id: 'delete', label: t('menu.deleteSession'), icon: { key: 'workspace.delete' }, danger: true, afterContent: true,
+      run: () => { actions.requestSessionDelete(target.sessionId) },
     }]
   })
 }

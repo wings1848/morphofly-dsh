@@ -22,13 +22,13 @@ import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { APPROVAL_POLICIES, setApprovalPolicy, type ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionLogOffset, SessionOrigin } from '@deepseek-ai/dsh-session'
 import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
 // Empty type imports carry the loader Context merge for the settlement await,
 // the cmdline Context merge for the appExit host value, and the sessionQuery
-// Context merge for exact Session adoption.
+// and agentPresets Context merges for exact Session adoption.
 import type {} from '@deepseek-ai/cordis-plugin-loader'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -69,6 +69,8 @@ export const Config: z<Config> = z.object({
 
 /** Outcome of one owned run interval. */
 interface RunOutcome {
+  /** Whether the interval has opened a turn; earlier events are not part of the run. */
+  started: boolean
   text: string
   reason: SessionEvent<'turn/end'>['data']['reason'] | undefined
 }
@@ -81,36 +83,28 @@ interface HeadlessIo {
   exit(code: number): void
 }
 
-/** Aggregate the interval's last assistant text; only its final turn can establish completion. */
-function summarize(session: Session, firstSeq: SessionLogOffset): RunOutcome {
-  let started = false
-  let text = ''
-  let reason: SessionEvent<'turn/end'>['data']['reason'] | undefined
-  const length = session.seq
-  for (let seq = firstSeq; seq < length; seq++) {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const event = session.eventAt(SessionSeq(seq))
-    if (event === undefined) {
-      throw new Error(`headless summary cannot read seq ${String(seq)} below captured length ${String(length)}`)
-    }
-    if (event.type === 'turn/start') {
-      started = true
-      reason = undefined
-      continue
-    }
-    if (!started) continue
-    if (event.type === 'assistant/message') {
-      const joined = extractTextContent(event.data.message.content)
-      if (joined !== '') text = joined
-    }
-    if (event.type === 'turn/end') reason = event.data.reason
+/**
+ * Fold one event of the interval that starts at `firstSeq`: keep the last
+ * assistant text; only the final turn can establish completion.
+ */
+function summarize(outcome: RunOutcome, firstSeq: SessionLogOffset, event: SessionEvent): void {
+  if (event.seq < firstSeq) return
+  if (event.type === 'turn/start') {
+    outcome.started = true
+    outcome.reason = undefined
+    return
   }
-  return { text, reason }
+  if (!outcome.started) return
+  if (event.type === 'assistant/message') {
+    const joined = extractTextContent(event.data.message.content)
+    if (joined !== '') outcome.text = joined
+  }
+  if (event.type === 'turn/end') outcome.reason = event.data.reason
 }
 
 /**
  * Project provider-reported reasoning from one owned run to stderr as it is
- * streamed, while keeping final outcome derivation on the durable log.
+ * streamed, while keeping final outcome derivation on committed Session events.
  * @param ctx - plugin context carrying the live Assistant frame feed.
  * @param agent - the exact Agent whose reasoning belongs to this invocation.
  * @param stderr - progress output sink.
@@ -177,50 +171,25 @@ function streamReasoning(
 /** The Session facts that decide whether the runner may drive it directly. */
 interface AdoptableHeader {
   cwd?: string | undefined
-  origin?: 'subagent' | undefined
-  agentPreset?: string | undefined
-}
-
-/** Iterate a live Session's durable events in order. */
-function* liveEvents(session: Session): Generator<SessionEvent> {
-  const length = session.seq
-  for (let seq = 0; seq < length; seq++) {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const event = session.eventAt(SessionSeq(seq))
-    if (event === undefined) {
-      throw new Error(`headless adoption cannot read seq ${String(seq)} below captured length ${String(length)}`)
-    }
-    yield event
-  }
+  origin?: SessionOrigin | undefined
 }
 
 /**
- * The preset a Session currently runs under: its creation header advanced by
- * the last `agent-preset/selected` event. The header is only a creation fact;
- * the presets plugin reconstructs a session's composition from the projection.
+ * The registry whose projection records the preset a Session currently runs
+ * under. The header names only the creation-time preset, which a blank Session
+ * can replace.
  */
-function currentPreset(header: AdoptableHeader, events: Iterable<SessionEvent>, sessionId: SessionId): string | undefined {
-  let preset = header.agentPreset
-  for (const event of events) {
-    // Owned by dsh-agent-preset-registry, which this bundle does not compose, so the
-    // event is read structurally rather than through its module augmentation.
-    const candidate = event as unknown as { type: string; data?: { agentPreset?: unknown } }
-    if (candidate.type !== 'agent-preset/selected') continue
-    const selected = candidate.data?.agentPreset
-    // A corrupt record must not read as "no preset": that would let the run
-    // continue under this bundle's composition instead of the recorded one.
-    if (typeof selected !== 'string' || selected === '') {
-      throw new Error(`session "${sessionId}" records a malformed agent-preset/selected event and cannot be adopted`)
-    }
-    preset = selected
+function requirePresets(ctx: Context): Context['agentPresets'] {
+  const presets = ctx.get('agentPresets')
+  if (presets === undefined) {
+    throw new Error('headless --session-id requires the agentPresets service; the dsh-headless bundle mounts it')
   }
-  return preset
+  return presets
 }
 
 /** Reject a Session the one-shot runner must not adopt. */
-function assertAdoptable(header: AdoptableHeader, events: Iterable<SessionEvent>, sessionId: SessionId, cwd: string): void {
-  const preset = currentPreset(header, events, sessionId)
-  if (preset !== undefined) {
+function assertAdoptable(header: AdoptableHeader, preset: string | null, sessionId: SessionId, cwd: string): void {
+  if (preset !== null) {
     // This bundle composes no preset roster, so resuming the session here would
     // silently run it under the headless tools and prompts instead of the
     // composition its log records.
@@ -245,21 +214,21 @@ function assertAdoptable(header: AdoptableHeader, events: Iterable<SessionEvent>
  * first round omits the option instead, so a typo cannot pass as a brand-new
  * conversation.
  * @param ctx - plugin context carrying the Session query service.
- * @param agents - the core Agent registry.
+ * @param stopped - whether this activation or its owner is shutting down.
  * @param sessionId - exact Session identity to adopt.
  * @param agentOptions - provider/model pair for this run.
  * @param setup - per-Agent scope setup installing the model selection.
  * @param cwd - working directory resolved in the mounted filesystem.
- * @returns the resumed Agent.
+ * @returns the resumed Agent, or undefined if startup was cancelled.
  */
 async function resolveAgent(
   ctx: Context,
-  agents: Context['agents'],
+  stopped: () => boolean,
   sessionId: SessionId,
   agentOptions: AgentOptions,
   setup: (agentCtx: Context, agent: Agent) => void | Promise<void>,
   cwd: string,
-): Promise<Agent> {
+): Promise<Agent | undefined> {
   // Resuming promises the caller a log a later process can continue. Without a
   // durable log the run would succeed, print the id, and still lose the whole
   // history at exit, so a miscomposed profile fails loud before the resume.
@@ -272,7 +241,8 @@ async function resolveAgent(
   if (query === undefined) {
     throw new Error('headless --session-id requires the sessionQuery service; dsh-base provides it')
   }
-  const live = agents.get(sessionId)
+  const presets = requirePresets(ctx)
+  const live = ctx.agents.get(sessionId)
   if (live !== undefined) {
     // A live Agent already has an owner that may still drive it, and `whenIdle`
     // is not a single-message signal: folding its next interval into this run
@@ -280,19 +250,27 @@ async function resolveAgent(
     // The runner cannot claim an exclusive interval over an Agent it did not
     // create, so it refuses the identity; the adoptability rules run first so a
     // real mismatch is named instead of the generic refusal.
-    assertAdoptable(live.session.header, liveEvents(live.session), sessionId, cwd)
+    assertAdoptable(live.session.header, presets.presetForSession(live.session), sessionId, cwd)
     throw new Error(`session "${sessionId}" is live in this process, so the one-shot runner cannot own an exclusive run interval`)
   }
   try {
     using observation = await query.observeSession(sessionId)
-    assertAdoptable(observation.header, observation.events, sessionId, cwd)
-    const { agent } = await agents.resume({ resumeSessionId: sessionId, agentOptions, setup })
+    if (stopped()) return
+    const observedPreset = observation.projections?.values.agentPreset
+    if (observedPreset === undefined) {
+      throw new Error(`session "${sessionId}" was observed without its agent preset projection, so it cannot be adopted`)
+    }
+    assertAdoptable(observation.header, observedPreset, sessionId, cwd)
+    const { agent } = await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions, setup })
+    if (stopped()) return
     // The observation is a snapshot: another writer may have appended a preset
-    // selection before this process took the write lease. Re-check the log
+    // selection before this process took the write lease. Re-check the Session
     // resume actually attached, now that no other process can append.
-    assertAdoptable(agent.session.header, liveEvents(agent.session), sessionId, cwd)
+    assertAdoptable(agent.session.header, presets.presetForSession(agent.session), sessionId, cwd)
     return agent
   } catch (error: unknown) {
+    // Agent setup rejects with a cancellation once its owner starts unloading.
+    if (stopped()) return
     if (!(error instanceof SessionQueryError) || error.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
     // --session-id resumes a conversation that already exists; starting a new
     // one is the no-id path, which generates its own identity and reports it in
@@ -318,14 +296,18 @@ function fail(io: HeadlessIo, error: unknown, json: boolean): void {
  * @param io - process-facing effects.
  */
 async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> {
+  // The signal aborts when this execution starts unloading and stays aborted
+  // when a restart reuses the fiber. Application exit unloads the top fiber
+  // before this one; a run must not start new work then.
+  const { signal } = ctx.fiber
+  let application = ctx.fiber
+  while (application.parent.fiber !== application) application = application.parent.fiber
+  const stopped = (): boolean => signal.aborted || !application.isLive
   // Loader siblings mount concurrently. Await the complete application before
   // creating an Agent so its scoped tools and adapters are not half-composed.
   await ctx.get('loader')?.await()
-  const agents = ctx.get('agents')
-  const defaultModel = ctx.get('agentDefaultModel')
-  const sessions = ctx.get('sessions')
-  // Early process shutdown can dispose the tree while settlement is pending.
-  if (agents === undefined || defaultModel === undefined || sessions === undefined) return
+  if (stopped()) return
+  const sessions = ctx.sessions
 
   // A Cordis overlay sets the row directly and bypasses the CLI trim check, so
   // the same public setting must fail here rather than become a blank identity.
@@ -356,11 +338,12 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   const task = config.task === undefined || config.task === '-'
     ? await internals.readStdin()
     : config.task
+  if (stopped()) return
   if (task.trim() === '') {
     throw new Error('a task is required, for example: dsh --profile headless "run the tests"')
   }
 
-  const selection = defaultModel.currentSelection()
+  const selection = ctx.agentDefaultModel.currentSelection()
   const agentOptions: AgentOptions = { ...selection }
   // This bundle composes no preset roster, so the model-facing rows sit in the
   // host plane and the agent reads them from the global layer. A deployment
@@ -383,26 +366,31 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   const sessionId = brandString<SessionId>(config.sessionId ?? `session-${randomUUID()}`)
   const fs = ctx.get('fs')
   const cwd = fs === undefined ? process.cwd() : fs.processPath(await fs.resolve('.'))
+  if (stopped()) return
   const agent = config.sessionId === undefined
-    ? (await agents.create({
-      sessionId,
-      meta: { cwd },
-      agentOptions,
-      setup,
-    })).agent
-    : await resolveAgent(ctx, agents, sessionId, agentOptions, setup, cwd)
+    ? await ctx.agents.create({ sessionId, meta: { cwd }, agentOptions, setup }).then(
+      created => created.agent,
+      // Agent setup rejects with a cancellation once its owner starts unloading.
+      (error: unknown) => { if (!stopped()) throw error },
+    )
+    : await resolveAgent(ctx, stopped, sessionId, agentOptions, setup, cwd)
+  if (agent === undefined || stopped()) return
   await agent.whenIdle()
+  if (stopped()) return
   if (config.sessionId !== undefined) {
     // The resume-time check read a snapshot; an overlay can still append a
     // preset selection between it and the interval this run now owns, so
-    // re-read the log the runner holds before submitting the task.
-    assertAdoptable(agent.session.header, liveEvents(agent.session), sessionId, cwd)
+    // re-read the Session the runner holds before submitting the task.
+    assertAdoptable(agent.session.header, requirePresets(ctx).presetForSession(agent.session), sessionId, cwd)
   }
   if (permissionMode !== undefined && permissions !== undefined) permissions.set(agent.session, permissionMode)
   if (approvalPolicy !== undefined && approval?.overrideOf(agent.session) !== approvalPolicy) {
     setApprovalPolicy(agent.session, approvalPolicy)
   }
+  // Policy changes can synchronously trigger disposal before we attach listeners.
+  if (stopped()) return
   const firstSeq = agent.session.seq
+  const outcome: RunOutcome = { started: false, text: '', reason: undefined }
   const projection = config.json === true ? projectJsonRun(ctx, agent, io.stdout, { cwd }) : undefined
   const stopReasoning = projection === undefined ? streamReasoning(ctx, agent, io.stderr) : undefined
   let failure: { error: unknown; atOffset: SessionLogOffset } | undefined
@@ -412,6 +400,18 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   const stopTerminals = ctx.on('session/event', (session, event) => {
     if (session === agent.session && event.type === 'turn/end'
       && failure !== undefined && event.seq >= failure.atOffset) failure = undefined
+  })
+  // The Agent's own scope keeps this listener until the Agent is idle, so a
+  // tree disposal that removes the listeners above still folds the cancelled turn.
+  // Dispatch discards a listener exception; keep the first for the read below.
+  let foldFailure: { error: unknown } | undefined
+  const stopOutcome = agent.ctx.on('session/event', (session, event) => {
+    if (session !== agent.session || foldFailure !== undefined) return
+    try {
+      summarize(outcome, firstSeq, event)
+    } catch (error: unknown) {
+      foldFailure = { error }
+    }
   })
   try {
     try {
@@ -432,7 +432,7 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
     }
     await sessions.flush(agent.session)
     if (failure !== undefined) throw failure.error
-    const outcome = summarize(agent.session, firstSeq)
+    if (foldFailure !== undefined) throw foldFailure.error
     if (projection === undefined) io.stdout.write(outcome.text + '\n')
     else projection.finish(outcome.text, outcome.reason)
     if (outcome.reason?.kind === 'error') {
@@ -442,6 +442,7 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   } finally {
     stopErrors()
     stopTerminals()
+    stopOutcome()
     projection?.dispose()
   }
 }
@@ -452,8 +453,7 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
  * @param config - validated task and run options.
  */
 export function apply(ctx: Context, config: Config): void {
-  // Read through the global service store, not the property proxy: appExit is
-  // an optional host value, never an injected dependency.
+  // appExit is an optional host value, not an injected dependency.
   const exit = ctx.get('appExit')
   if (exit === undefined) {
     throw new Error('headless-runner: the launcher must provide ctx.appExit before the tree mounts')

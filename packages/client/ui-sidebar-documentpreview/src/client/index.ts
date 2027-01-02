@@ -1,17 +1,10 @@
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /**
- * Browser half: register `text` as a right-Sidebar tab type.
- *
- * The type reaches the Sidebar through its public path only: the definition into
- * `ctx.sidebarRightTabs`, the body into the keyed `sidebar.right.pane.tab`
- * seat, and the chip title into `sidebar.right.pane.tab.title`, both under the
- * definition's `id`. Nothing here reaches into the Sidebar's store, its
- * panes, or its sequence. The file's metadata comes from the standard
- * `useResource`, served by the `file` provider; the content is this type's own
- * business, read through its face. Every import from another
- * client plugin is a type.
+ * Registers the text tab body and title under the same definition ID. The file resource supplies
+ * metadata while the preview owns page reads and the writes of edited files.
+ * @see [What it registers](../../README.md#what-it-registers)
  */
-import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
@@ -21,18 +14,21 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type { WorkspaceFileParams } from '@deepseek-ai/dsh-api-workspace-files/client'
+import { bytesToBase64 } from '@deepseek-ai/dsh-util-crypto'
 import { SummaryPreview, SummaryTitle } from './SummaryPreview.tsx'
 import { TextPreview } from './TextPreview.tsx'
 import type { TextPreviewInjected } from './TextPreview.tsx'
 import { TextTitle } from './TextTitle.tsx'
-import { TEXTPREVIEW_ID, textDefinition } from './definition.ts'
+import { TEXTPREVIEW_ID, TEXTPREVIEW_KIND, textDefinition } from './definition.ts'
+import { FILES_PAGE_KIND } from './directory-handoff.ts'
 import { textFace } from './face.ts'
-import { createReadPage } from './rpc.ts'
-import { createTextStore } from './store.ts'
+import { createReadPage, locationOf } from './rpc.ts'
+import { createTextStore, type TextStore } from './store.ts'
+import { UnsavedTabs } from './unsaved.ts'
+import { createEditToastSource, EditToast } from './EditToast.tsx'
 import { en, ja, es, fr, de, ru, pt, zh } from './locales.ts'
 import { DocumentPreviewRegistry } from './document/registry.ts'
 import { documentTabInfoFactory } from './document/contract.ts'
-import { apply as registerText } from './text/index.ts'
 import { apply as registerMarkdown } from './markdown/index.ts'
 import { apply as registerHtml } from './html/index.ts'
 import { apply as registerImage } from './image/index.ts'
@@ -52,7 +48,9 @@ export type { TextPreviewProps } from './TextPreview.tsx'
 export type { TextInjected } from './face.ts'
 export type { ReadDocumentBytes, DocumentFileBytes, ReadWorkspaceFilePage, SessionFile, WorkspaceFilesReadRemote } from './rpc.ts'
 export type { TextPage, TextState, TextStore, TextTabState } from './store.ts'
-export type { DocumentContent, DocumentPreviewProps, DocumentTextPage } from './document/contract.ts'
+export type {
+  DocumentContent, DocumentEditController, DocumentPreviewProps, DocumentScrollNavigation, DocumentTextPage,
+} from './document/contract.ts'
 export type { DocumentLoadMode, DocumentPreviewDefinition } from './document/registry.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -77,7 +75,7 @@ declare module '@deepseek-ai/dsh-client-ui-sidebar-right/client' {
   }
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Text-preview progress, paging, change, control, and failure lines. */
     sidebarDocumentPreview: import('./locales.ts').SidebarDocumentPreviewKey
@@ -85,30 +83,79 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 /**
- * Required browser services: the tab registry, the slot registry, copy, and the
- * workspace Remote for bytes and paged text reads.
+ * Required browser services: the tab registry and its controller, the slot registry, copy, the
+ * workspace Remote for bytes, paged text reads, and writes.
  */
-export const inject = ['slots', 'locale', 'sidebarRightTabs', 'remote', 'remote.workspaceFiles', 'configForms', 'resources', 'fileDrag']
+export const inject = [
+  'slots', 'locale', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote:workspaceFiles', 'configForms', 'resources', 'fileDrag',
+]
 
 /**
  * Client plugin body: register the type, its dictionaries, its body, and its chip title.
- * @param ctx - client root context carrying the registry, slots, copy, and file readers.
+ * @param ctx - client root context carrying the registry, slots, copy, and file access.
  * @param config - Host-synced Office and Excel limits, read once here; an absent value uses the schema defaults.
  */
 export function apply(ctx: ClientContext, config: SyncedConfig<DocumentPreviewConfig>): void {
   const previews = new DocumentPreviewRegistry()
-  const disposePreviews = ctx.reflect.provide('documentPreviews', previews)
+  const disposePreviews = ctx[ClientContext.services].provide('documentPreviews', previews)
   ctx.effect(() => disposePreviews)
-  ctx.effect(() => ctx.sidebarRightTabs.register(textDefinition()), 'ui-sidebar-documentpreview: text type')
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-sidebar-documentpreview: dictionaries')
 
-  const store = createTextStore()
+  const handle = createTextStore()
+  const instances = new Map<string, ReturnType<TextStore['create']>>()
+  const store: typeof handle = {
+    ...handle,
+    create: (scopeKey) => {
+      const instance = handle.create(scopeKey)
+      if (scopeKey !== undefined) instances.set(scopeKey, instance)
+      return { ...instance, clearPersisted() {
+        instance.clearPersisted()
+        if (scopeKey !== undefined) instances.delete(scopeKey)
+      } }
+    },
+  }
+  const unsaved = new UnsavedTabs()
+  const lifetime = new AbortController()
+  ctx.effect(() => () => { lifetime.abort() }, 'ui-sidebar-documentpreview: lifetime')
+  ctx.effect(() => ctx.sidebarRightTabs.register(textDefinition()), 'ui-sidebar-documentpreview: text type')
+  ctx.effect(() => unsaved.guardPage(), 'ui-sidebar-documentpreview: leaving the page')
+  ctx.effect(() => ctx.sidebarRight.registerCloseHandler(TEXTPREVIEW_KIND, (sessionId, tab) => {
+    const confirmed = unsaved.confirm(sessionId, tab.id)
+    if (confirmed === undefined) return undefined
+    // The question shows in the tab's body, which only the selected tab renders.
+    if (ctx.sidebarRight.mounted.getSnapshot() === sessionId) ctx.sidebarRight.focus(tab.id, { reveal: true })
+    void confirmed.then((ok) => {
+      if (!ok) return
+      unsaved.discard(sessionId, tab.id)
+      ctx.sidebarRight.closeIn(sessionId, tab.id)
+    })
+    return false
+  }), 'ui-sidebar-documentpreview: closing an unsaved tab')
+  const toast = createEditToastSource()
   const face = textFace(
     createReadPage(ctx.remote),
-    (file, signal) => ctx.remote.workspaceFiles.readBytes(file.sessionId, file.path, {}, signal),
+    (file, signal) => ctx.remote.workspaceFiles.readBytes(file.sessionId, locationOf(file), {}, signal),
     ctx.resources,
+    {
+      write: (file, data, options, signal) => ctx.remote.workspaceFiles.writeBytes(
+        file.sessionId, locationOf(file), bytesToBase64(data), options, signal,
+      ),
+      stat: (file, signal) => ctx.remote.workspaceFiles.stat(file.sessionId, locationOf(file), signal),
+      unsaved,
+      tabState: (sessionId, tabId) => instances.get(sessionId)?.getSnapshot().byTab[tabId],
+      signal: lifetime.signal,
+      // The mounted editor holds edited text, its undo history, and its find panel.
+      retain: (sessionId, tabId) => ctx.sidebarRight.tabDomain.occurrence(sessionId, { id: tabId }).retain(),
+      markDirty: (sessionId, tabId) => ctx.sidebarRight.tabDomain.occurrence(sessionId, { id: tabId }).markDirty(),
+      notifyFailure: toast.report,
+    },
   )
   const source = { getSnapshot: previews.getSnapshot, subscribe: previews.subscribe }
+  const directorySource = {
+    getSnapshot: () => ctx.sidebarRightTabs.get(FILES_PAGE_KIND) !== undefined,
+    subscribe: (listener: () => void) => ctx.sidebarRightTabs.subscribe(listener),
+  }
+  const hooks = { documentPreviews: source, directoryPreviews: directorySource }
   ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
     {
       name: 'sidebar.right.pane.tab', key: TEXTPREVIEW_ID, locale: NS, store,
@@ -120,7 +167,11 @@ export function apply(ctx: ClientContext, config: SyncedConfig<DocumentPreviewCo
       },
       inject: (sessionId, actions): TextPreviewInjected => ({
         ...face(sessionId, actions),
-        hooks: { documentPreviews: source },
+        isOpen: (address) => {
+          const { kind } = ctx.sidebarRightTabs.claim(address)
+          return ctx.sidebarRight.tabsIn(sessionId).some(tab => tab.contentId === address && tab.kind === kind)
+        },
+        hooks,
       }),
     },
     TextPreview,
@@ -129,7 +180,10 @@ export function apply(ctx: ClientContext, config: SyncedConfig<DocumentPreviewCo
     { name: 'sidebar.right.pane.tab.title', key: TEXTPREVIEW_ID },
     TextTitle,
   )), 'ui-sidebar-documentpreview: text title')
-  registerText(ctx)
+  ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay', id: 'document-preview.edit-toast', locale: NS,
+    inject: () => ({ hooks: toast.hooks, dismiss: toast.dismiss }),
+  }, EditToast)), 'ui-sidebar-documentpreview: edit failures')
   registerMarkdown(ctx)
   registerHtml(ctx)
   registerImage(ctx)
@@ -150,3 +204,5 @@ export function apply(ctx: ClientContext, config: SyncedConfig<DocumentPreviewCo
     name: 'sidebar.right.pane.tab.title', key: summaryId, locale: 'documentMarkdown',
   }, SummaryTitle)), 'ui-sidebar-documentpreview: summary title')
 }
+
+export type { OfficeBodyProps } from './office/OfficeBody.tsx'

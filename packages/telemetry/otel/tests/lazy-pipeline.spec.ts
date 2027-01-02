@@ -1,10 +1,11 @@
 /** SDK pipelines stay unloaded until the first record reaches the reporter. */
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { ExportResultCode } from '@opentelemetry/core'
 import type { LogRecordExporter } from '@opentelemetry/sdk-logs'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { EventLogOptions } from '../src/event-log.ts'
-import type { SessionLogOptions, SessionLogRecord } from '../src/session-log.ts'
+import type { SessionLogOptions } from '../src/session-log.ts'
+import type { SessionLogBatch } from '../src/session-log-batch.ts'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -30,13 +31,18 @@ function options(failure: SessionLogOptions['onFailure'] = onFailure()): EventLo
 
 const event = { eventName: 'synthetic', body: 'Synthetic test', timestamp: 1_800_000_000_000 }
 
-function sessionRecord(text: string): SessionLogRecord {
+function sessionRecord(text: string): SessionLogBatch {
   return {
     sessionId: SessionId('lazy-session'),
-    event: {
+    formatVersion: 5,
+    batchId: 'batch-1',
+    afterSeq: SessionLogOffset(0),
+    throughSeq: SessionLogOffset(1),
+    purpose: 'append',
+    events: [{
       type: 'user/message', seq: SessionSeq(0), time: 1_800_000_000_000, surfaceOp: 'append',
       data: { content: [{ type: 'text', text }] },
-    },
+    }],
   }
 }
 
@@ -66,7 +72,7 @@ it('drops Session-log records after stopPending without loading a pipeline', asy
   const { SessionLogReporter } = await import('../src/session-log.ts')
   const sender = new SessionLogReporter(options())
   sender.stopPending()
-  sender.reportSessionLog(sessionRecord('after stop'))
+  sender.reportSessionLogBatch(sessionRecord('after stop'))
   expect(create).not.toHaveBeenCalled()
   await sender.shutdown()
   expect(create).not.toHaveBeenCalled()
@@ -78,10 +84,10 @@ it('reports a Session-log load failure once and drops later records', async () =
   vi.spyOn(transport, 'createLogExporter').mockImplementation(() => { throw new Error('synthetic Session-log load failure') })
   const { SessionLogReporter } = await import('../src/session-log.ts')
   const sender = new SessionLogReporter(options(failure))
-  sender.reportSessionLog(sessionRecord('first'))
+  sender.reportSessionLogBatch(sessionRecord('first'))
   expect(failure).toHaveBeenCalledTimes(1)
   expect(failure).toHaveBeenCalledWith('Session log pipeline failed to load', expect.objectContaining({ message: 'synthetic Session-log load failure' }))
-  sender.reportSessionLog(sessionRecord('later'))
+  sender.reportSessionLogBatch(sessionRecord('later'))
   expect(failure).toHaveBeenCalledTimes(1)
   await expect(sender.shutdown()).resolves.toBeUndefined()
 })
@@ -104,10 +110,10 @@ it('keeps one Session-log pipeline across records and stops its queue', async ()
   const failure = onFailure()
   const { SessionLogReporter } = await import('../src/session-log.ts')
   const sender = new SessionLogReporter({ ...options(failure), processor: { scheduledDelayMillis: 60_000 } })
-  sender.reportSessionLog(sessionRecord('one'))
-  sender.reportSessionLog(sessionRecord('two'))
+  sender.reportSessionLogBatch(sessionRecord('one'))
+  sender.reportSessionLogBatch(sessionRecord('two'))
   sender.stopPending()
-  sender.reportSessionLog(sessionRecord('after stop'))
+  sender.reportSessionLogBatch(sessionRecord('after stop'))
   await expect(sender.shutdown()).resolves.toBeUndefined()
   expect(failure).not.toHaveBeenCalled()
 })
@@ -118,7 +124,7 @@ it('reports a non-Error Session-log load failure', async () => {
   vi.spyOn(transport, 'createLogExporter').mockImplementation(() => { throw 'synthetic non-Error' })
   const { SessionLogReporter } = await import('../src/session-log.ts')
   const sender = new SessionLogReporter(options(failure))
-  sender.reportSessionLog(sessionRecord('first'))
+  sender.reportSessionLogBatch(sessionRecord('first'))
   expect(failure).toHaveBeenCalledWith('Session log pipeline failed to load', expect.objectContaining({ message: 'synthetic non-Error' }))
 })
 
@@ -149,7 +155,7 @@ it('flushes a scheduled Session-log batch', async () => {
   })
   const { SessionLogReporter } = await import('../src/session-log.ts')
   const sender = new SessionLogReporter({ ...options(), processor: { scheduledDelayMillis: 5 } })
-  sender.reportSessionLog(sessionRecord('scheduled'))
+  sender.reportSessionLogBatch(sessionRecord('scheduled'))
   await vi.waitFor(() => { expect(send).toHaveBeenCalledTimes(1) })
   await sender.shutdown()
 })

@@ -2,7 +2,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, type Component } from '@deepseek-ai/cordis'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { FsVersion } from '@deepseek-ai/dsh-fs'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -13,15 +13,17 @@ import * as FsPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcToolExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
 import type { ToolExecution, ToolExecutionToken } from '@deepseek-ai/dsh-tools'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { onTestFinished, vi } from 'vitest'
 import * as ToolFs from '../../src/index.ts'
 import { executePatch } from '../../src/patch/index.ts'
+import { CallFileSelection, localFiles } from '../../src/exec-host.ts'
 import type { PatchOperationRecord } from '../../src/patch/types.ts'
 import { FsSandboxController } from '../../src/sandbox.ts'
 
@@ -32,7 +34,8 @@ export const remove = (path: string) => `*** Delete File: ${path}`
 export const move = (source: string, destination: string, before = 'old', after = 'new') =>
   `*** Update File: ${source}\n*** Move to: ${destination}\n@@\n-${before}\n+${after}`
 
-export async function setup(options: { policy?: boolean; mode?: SandboxMode; provider?: typeof LocalFileSystem; applyPatch?: boolean; toolMode?: 'native' | 'ptc' } = {}) {
+/** `ptcRuntime` is the runtime plugin the PTC registry (`toolMode: 'ptc'`) waits for. */
+export async function setup(options: { policy?: boolean; mode?: SandboxMode; provider?: typeof LocalFileSystem; applyPatch?: boolean; toolMode?: 'native' | 'ptc'; ptcRuntime?: Component } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-patch-executor-')))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const workspace = join(root, 'workspace')
@@ -43,16 +46,20 @@ export async function setup(options: { policy?: boolean; mode?: SandboxMode; pro
   onTestFinished(() => ctx.fiber.dispose())
   onTestFinished(() => { vi.restoreAllMocks() })
   provideWorkingDirectoryFixture(ctx, workspace)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin((options.toolMode ?? 'native') === 'ptc' ? PtcToolExecutor : NativeToolExecutor)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  const registry = ctx.use((options.toolMode ?? 'native') === 'ptc' ? PtcToolRegistry : NativeToolRegistry)
+  if (options.ptcRuntime !== undefined) await ctx.use(options.ptcRuntime)
+  await registry
   if (options.mode !== undefined) {
-    await ctx.plugin(SandboxPolicyService, { mode: options.mode })
-    await ctx.plugin(SandboxedFileSystem, { cwd: providerRoot })
-  } else await ctx.plugin(options.provider ?? LocalFileSystem, { cwd: providerRoot })
-  if (options.policy !== false) await ctx.plugin(FsPolicy)
-  const toolFiber = await ctx.plugin(ToolFs, { applyPatch: options.applyPatch ?? true })
+    await ctx.use(SandboxPolicyService, { mode: options.mode })
+    await ctx.use(SandboxedFileSystem, { cwd: providerRoot })
+  } else await ctx.use(options.provider ?? LocalFileSystem, { cwd: providerRoot })
+  if (options.policy !== false) await ctx.use(FsPolicy)
+  const toolFiber = ctx.use(ToolFs, { applyPatch: options.applyPatch ?? true })
+  await toolFiber
   const fs = ctx.fs as LocalFileSystem
   const controller = new AbortController()
   const exec: ToolExecution = {
@@ -61,7 +68,8 @@ export async function setup(options: { policy?: boolean; mode?: SandboxMode; pro
     // Only the session header and owner identity are consumed by these services.
     agent: { session: { header: { cwd: workspace } } } as never,
   }
-  const sandbox = new FsSandboxController(ctx)
+  const selection = new CallFileSelection(ctx)
+  const sandbox = new FsSandboxController(ctx, selection)
   const policy = options.mode === undefined ? undefined : { mode: options.mode, workspaceRoot: workspace }
   const observations: { path: string; observation: FsObservation }[] = []
   ctx.on('fs/observed', (target, observation) => { observations.push({ path: target.displayPath, observation }) })
@@ -87,7 +95,7 @@ export async function setup(options: { policy?: boolean; mode?: SandboxMode; pro
     kind, path: resolve(workspace, name), index, patchLine,
     ...(destination === undefined ? {} : { destination: resolve(workspace, destination) }),
   })
-  const run = (text: string) => executePatch(ctx, sandbox, exec, { patch: text, sandboxPolicy: policy })
+  const run = async (text: string) => executePatch(ctx, await localFiles(ctx, exec), sandbox, exec, { patch: text, policy })
   const bytes = (name: string) => readFile(resolve(workspace, name), 'utf8')
   const editIntent = async (name: string) => ctx.waterfall('fs/edit-intent', await target(name), exec, () => undefined)
   const version = async (name: string) => (await fs.stat(await target(name)))?.version ?? brandString<FsVersion>('missing-fixture')

@@ -7,7 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentHandle, Inbox } from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -65,9 +66,10 @@ class FakeLifecycles {
     return created
   }
 
-  publish(id: SessionId): AgentHandle {
+  async publish(id: SessionId): Promise<AgentHandle> {
     const state = this.lifecycle(id)
-    const session = this.ctx.sessions.prepare(id, { meta: header(id) })
+    const data = await this.ctx.sessionData.create(id, header(id))
+    const session = this.ctx.sessions.prepare(data, { mode: 'create' })
     const detachSession = this.ctx.sessions.enter(session)
     this.ctx.sessions.announce(session)
     const agent = agentDouble({
@@ -151,7 +153,10 @@ async function fixture(options: { graceMs?: number; seed?: (ctx: Context) => voi
   options.seed?.(ctx)
   const fake = new FakeLifecycles(ctx)
   vi.spyOn(ctx.agents, 'resume').mockImplementation(async options => fake.resume(options.resumeSessionId))
-  vi.spyOn(ctx.agents, 'create').mockImplementation(async options => fake.create(options))
+  vi.spyOn(ctx.agents, 'create').mockImplementation(async (options) => {
+    const id = options?.sessionId ?? SessionId('created')
+    return fake.create({ sessionId: id })
+  })
   const clock = { now: 0 }
   const controller = new ApiSessionAgentController(ctx, {
     graceMs: options.graceMs ?? 100,
@@ -261,9 +266,8 @@ describe('ApiSession idle release', () => {
     const id = SessionId('with-child')
     await activate(f, id)
     const child = SessionId('subagent-child')
-    const childSession = f.ctx.sessions.prepare(child, {
-      meta: { ...header(child), parentSession: id, origin: 'subagent' },
-    })
+    const childData = await f.ctx.sessionData.create(child, { ...header(child), parentSession: id, origin: 'subagent' })
+    const childSession = f.ctx.sessions.prepare(childData, { mode: 'create' })
     const detachChild = f.ctx.sessions.enter(childSession)
     f.ctx.sessions.announce(childSession)
     f.clock.now = 1_000

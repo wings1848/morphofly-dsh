@@ -15,7 +15,8 @@ import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { AssistantStreamRecord } from '@deepseek-ai/dsh-llm'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type { JsonlCompression } from '../src/format.ts'
 import { logPath, sessionDir } from '../src/format.ts'
@@ -47,9 +48,10 @@ const mounts: Mounted[] = []
 async function mount(compression: JsonlCompression = 'none'): Promise<Mounted> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-jsonl-sidecar-'))
   const ctx = new Context()
+  await ctx.use(MemorySessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(JsonlSessionPersistence, { root, compression })
-  const session = ctx.sessions.create(SessionId('stream-sidecar'))
+  const session = await createLiveSession(ctx, { id: SessionId('stream-sidecar') })
   const handle = await ctx.sessionPersistence.create(session.header)
   const mounted = { root, ctx, session, handle }
   mounts.push(mounted)

@@ -4,7 +4,7 @@ import type {
   ConversationMatch, ConversationNodeContext, ConversationNodeDefinition,
   RequestView,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { trajectoryNode } from './trajectory-definition-common.ts'
 import type { TrajectoryPartialAssistant } from './trajectory-contract.ts'
@@ -13,8 +13,7 @@ import {
 } from './trajectory-event-projection.ts'
 
 /* jscpd:ignore-start -- Target-owned Definitions intentionally keep their event
- * state machines independent; see ../../../../../.agents/notes/implemented/
- * architecture/2026-08-09-client-conversation-node-assembly.md. */
+ * state machines independent. See ../../../../../docs/subsystems/conversation.md. */
 interface UsageValue {
   readonly inputTokens: number
   readonly outputTokens: number

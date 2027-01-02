@@ -7,7 +7,7 @@ import {
   assertFixtureInventory, compareOrRefreshGolden, launchWebScaffold, seedSession, watchConsole, webSnapshotMode,
 } from './scaffold.ts'
 import { createChatScrollFixture } from './chat-scroll-fixture.ts'
-import { connectFreshWorkspace, newEnglishPage, saveFailureShot } from './support.ts'
+import { connectFreshWorkspace, newEnglishPage, saveFailureShot, settleComposerHeight } from './support.ts'
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('./expected/composer-focus', import.meta.url))
 const EXPECTED = join(SNAPSHOT_DIR, 'focus.expected.md')
@@ -123,7 +123,7 @@ async function exerciseComposer(page: Page): Promise<string[]> {
   const points = await page.locator('[data-composer-card]').evaluate((card) => {
     const box = card.getBoundingClientRect()
     const scroll = card.querySelector('[data-input-scroll]')!.getBoundingClientRect()
-    const rowElement = card.querySelector('[data-input-scroll]')!.nextElementSibling!
+    const rowElement = card.lastElementChild!
     const row = rowElement.getBoundingClientRect()
     const tools = rowElement.firstElementChild!.getBoundingClientRect()
     const trailing = rowElement.lastElementChild!.getBoundingClientRect()
@@ -170,6 +170,7 @@ async function exerciseComposer(page: Page): Promise<string[]> {
     expect(await selectionState(page)).toEqual(beforeResize)
   }
   observations.push('- resizing through 390px, 768px and 1680px preserves the editor, focus, draft and caret')
+  await settleComposerHeight(page)
   observations.push(await exerciseKeyboardViewport(page))
   return observations
 }
@@ -182,7 +183,7 @@ it('restores the previous caret or selection in fresh and existing sessions', as
     finally { await scaffold.close() }
   })
   const browser = await browserPromise
-  const fixture = createChatScrollFixture({ markerPrefix: 'COMPOSER_FOCUS', title: 'Composer focus', turns: 1 })
+  const fixture = await createChatScrollFixture({ markerPrefix: 'COMPOSER_FOCUS', title: 'Composer focus', turns: 1 })
   await seedSession(scaffold, fixture.log, 'composer-focus-web-e2e')
   const page = await newEnglishPage(browser)
   onTestFailed(() => saveFailureShot(page, 'web-e2e-composer-focus'))
@@ -192,7 +193,7 @@ it('restores the previous caret or selection in fresh and existing sessions', as
   const hero = await exerciseComposer(page)
 
   await page.getByRole('button', { name: 'Search sessions' }).click()
-  await page.getByRole('textbox', { name: 'Search session names', exact: true }).fill(fixture.markers.user(1))
+  await page.getByRole('textbox', { name: 'Search sessions', exact: true }).fill(fixture.markers.user(1))
   const result = page.getByRole('tree', { name: 'Search results' }).getByRole('treeitem')
   await expect.poll(() => result.count(), { timeout: 60_000 }).toBe(1)
   await result.click()
@@ -262,6 +263,7 @@ it('keeps mobile submission keyboard navigation in the composer while retaining 
             await page.keyboard.press(next)
             expect(await input.evaluate(element => document.activeElement === element)).toBe(true)
             await page.keyboard.press(next)
+            expect(await page.getByRole('button', { name: 'Expand composer', exact: true }).count()).toBe(0)
             const attachment = page.getByRole('button', { name: 'Add files or run commands', exact: true })
             expect(await attachment.evaluate(element => document.activeElement === element)).toBe(true)
             observations.push(`- ${platform}: clears the draft; focus remains on the composer card through response completion, then advances to the editor and attachment button`)

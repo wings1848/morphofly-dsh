@@ -63,8 +63,8 @@ async function bench(options: { readonly catalogReadable?: boolean } = {}) {
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
   runtime.remote.provideNamespaces({
-    session: {
-      modelCatalog: () => {
+    models: {
+      catalog: () => {
         catalogReads += 1
         return Promise.resolve(options.catalogReadable === false
           ? { ok: false, value: {} }
@@ -189,8 +189,8 @@ describe('viewer seat registration', () => {
 describe('single-slot shadow rank', () => {
   it('pins the shipped-rank failure the viewer seats must not repeat', async () => {
     const ctx = new Context()
-    const fiber = ctx.plugin(SlotRegistry)
-    await fiber.await()
+    const fiber = ctx.use(SlotRegistry)
+    await fiber
     const slots = ctx.get('slots') as SlotRegistry
     slots.register({
       name: 'root',

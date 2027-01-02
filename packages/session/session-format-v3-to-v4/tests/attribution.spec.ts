@@ -1,12 +1,24 @@
 /** Unknown producer attribution survives the native codec and detached Session reader. */
-import { describe, expect, it } from 'vitest'
-import { Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, replaySessionFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { SessionFormatEventCollector } from '@deepseek-ai/dsh-session-format'
 import type { SessionFormatEvent } from '@deepseek-ai/dsh-session-format'
 import { releasedV4SessionFormatCodec as codec, restoreReleasedV4Artifact } from '../src/index.ts'
-import { restoreV4AsCurrentSessionInputs } from './v4-target-catalog.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const header = { version: 4, id: 'unknown-attribution', createdAt: 1, isSeeded: false, delegationDepth: 0 }
+
+let ctx: Context
+beforeEach(async () => {
+  ctx = new Context()
+  await ctx.use(MemorySessionDataService)
+})
+afterEach(async () => {
+  await ctx.fiber.dispose()
+})
 
 describe('uninstalled producer attribution', () => {
   it.each(['user', 'developer'] as const)('preserves %s source metadata through decoding, adoption and derivation', (role) => {
@@ -31,11 +43,11 @@ describe('uninstalled producer attribution', () => {
     const restored = restoreReleasedV4Artifact(artifact, new Set(input.map(event => event.type)))
     expect(restored.events).toEqual(input)
     // The format reader validates stored JSON; adoption validates the current Session fields.
-    const current = restoreV4AsCurrentSessionInputs(restored)
-    const session = Session.fromRestore(
-      current.header.id, current.events, current.header,
-      SessionLogOffset(current.inheritedEventCount), 'detached',
-    )
+    const session = replaySessionFixture(ctx, {
+      id: brandString<SessionId>(header.id), events: restored.events as readonly SessionEvent[],
+      header: restored.header as unknown as SessionHeader,
+      inheritedEventCount: SessionLogOffset(restored.inheritedEventCount), eventState: 'detached',
+    })
     expect(session.deriveMessages()).toEqual([message])
     expect(restored.events.map(event => JSON.stringify(codec.encodeEvent(event)))).toEqual(physical)
   })

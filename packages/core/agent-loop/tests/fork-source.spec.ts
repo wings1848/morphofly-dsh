@@ -1,38 +1,37 @@
-/** Fork creation stores the supplied history; the JSONL backend persists the parent prefix first. */
+/** Fork creation stores the supplied history; a sharing backend persists the parent prefix first. */
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { SessionId, SessionSeq, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import { SessionId, SessionSeq, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session'
 import * as persistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 
-async function fixture() {
+async function fixture(_storage: 'jsonl' = 'jsonl') {
   const root = await mkdtemp(join(tmpdir(), 'dsh-agent-fork-source-'))
   const ctx = new Context()
   onTestFinished(async () => { try { await ctx.fiber.dispose() } finally { await rm(root, { recursive: true, force: true }) } })
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(persistence, { root, compression: 'none' })
+  await ctx.use(persistence, { root, compression: 'none' })
   await mountAgentLoopTestHarness(ctx)
   return { ctx, root }
 }
 
-it('stores a prepared open-prefix seed without changing its marker or repair order', async () => {
-  const { ctx } = await fixture()
-  const parent = ctx.sessions.create(SessionId('parent'))
-  const writer = await ctx.sessionPersistence.create(parent.header)
-  onTestFinished(() => writer.close())
+it.each(['jsonl'] as const)('stores a prepared open-prefix seed without changing its marker or repair order (%s)', async (storage) => {
+  const { ctx } = await fixture(storage)
+  const parent = await createLiveSession(ctx, { id: SessionId('parent') })
   parent.append('turn/start', { turn: 1 })
   const seed = buildForkSeed(parent.snapshotEvents(), SessionSeq(0))
   const stat = vi.spyOn(ctx.sessionPersistence, 'stat')
   const open = vi.spyOn(ctx.sessionPersistence, 'open')
   onTestFinished(() => { stat.mockRestore(); open.mockRestore() })
-  const child = await ctx.agents.create({
-    sessionId: SessionId('child'), inheritedEventCount: SessionLogOffset(1),
-    meta: { isSeeded: true }, seed, parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(1) },
+  const data = await ctx.sessionData.create(SessionId('child'), { isSeeded: true }, {
+    inheritedEventCount: SessionLogOffset(1),
+    seed,
+    parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(1) },
   })
+  const child = await ctx.agents.createFromData(data)
   expect(stat).not.toHaveBeenCalledWith(parent.id)
   expect(open).not.toHaveBeenCalledWith(parent.id, expect.anything(), expect.anything())
   expect(child.agent.session.snapshotEvents()).toEqual(seed)
@@ -46,17 +45,17 @@ it('stores a prepared open-prefix seed without changing its marker or repair ord
 })
 
 it('continues a JSONL child from its creation history while the parent keeps writing', async () => {
-  const { ctx } = await fixture()
-  const parent = ctx.sessions.create(SessionId('parent'))
-  const writer = await ctx.sessionPersistence.create(parent.header)
-  onTestFinished(() => writer.close())
+  const { ctx } = await fixture('jsonl')
+  const parent = await createLiveSession(ctx, { id: SessionId('parent') })
   parent.append('turn/start', { turn: 1 })
   parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   const seed = buildForkSeed(parent.snapshotEvents(), SessionSeq(1))
-  const child = await ctx.agents.create({
-    sessionId: SessionId('child'), inheritedEventCount: SessionLogOffset(2), meta: { isSeeded: true },
-    seed, parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(2) },
+  const data = await ctx.sessionData.create(SessionId('child'), { isSeeded: true }, {
+    inheritedEventCount: SessionLogOffset(2),
+    seed,
+    parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(2) },
   })
+  const child = await ctx.agents.createFromData(data)
   parent.append('turn/start', { turn: 2 })
   parent.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
   child.agent.session.append('turn/start', { turn: 2 })
@@ -78,23 +77,23 @@ it('continues a JSONL child from its creation history while the parent keeps wri
 
 it.each([0, 1, 2, 4])('flushes the selected prefix with initial durable count %s before later parent writes', async (persistedCount) => {
   const { ctx } = await fixture()
-  const parent = ctx.sessions.create(SessionId('parent'))
-  const writer = await ctx.sessionPersistence.create(parent.header)
-  onTestFinished(() => writer.close())
+  const parent = await createLiveSession(ctx, { id: SessionId('parent') })
   parent.append('turn/start', { turn: 1 })
-  if (persistedCount === 1) await writer.flush()
+  if (persistedCount === 1) await ctx.sessions.flush(parent)
   parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  if (persistedCount === 2) await writer.flush()
+  if (persistedCount === 2) await ctx.sessions.flush(parent)
   const prefix = parent.snapshotEvents()
   parent.append('turn/start', { turn: 2 })
   parent.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
-  if (persistedCount === 4) await writer.flush()
+  if (persistedCount === 4) await ctx.sessions.flush(parent)
   const seed = buildForkSeed(prefix, SessionSeq(1))
   const create = ctx.sessionPersistence.create.bind(ctx.sessionPersistence)
   const creating = vi.spyOn(ctx.sessionPersistence, 'create').mockImplementation(async (header, options) => {
-    expect(options?.parentSource).toMatchObject({ sessionId: parent.id, endSeq: prefix.length, events: seed })
+    expect(options?.parentSource).toEqual({ sessionId: parent.id, endSeq: prefix.length, continuation: seed.slice(prefix.length) })
+    expect((await ctx.sessionPersistence.stat(parent.id))?.eventCount ?? 0).toBe(persistedCount)
     const childWriter = await create(header, options)
     // The sharing backend drained the parent writer before referencing its prefix.
+    expect((await ctx.sessionPersistence.stat(parent.id))?.eventCount).toBe(4)
     expect((await childWriter.read()).events).toEqual(seed)
     parent.append('turn/start', { turn: 3 })
     parent.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
@@ -102,8 +101,12 @@ it.each([0, 1, 2, 4])('flushes the selected prefix with initial durable count %s
     return childWriter
   })
   onTestFinished(() => { creating.mockRestore() })
-  const child = await ctx.agents.create({ sessionId: SessionId('child'), inheritedEventCount: SessionLogOffset(2),
-    meta: { isSeeded: true }, seed, parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(2) } })
+  const data = await ctx.sessionData.create(SessionId('child'), { isSeeded: true }, {
+    inheritedEventCount: SessionLogOffset(2),
+    seed,
+    parentSource: { sessionId: parent.id, endSeq: SessionLogOffset(2) },
+  })
+  const child = await ctx.agents.createFromData(data)
   expect(child.agent.session.inheritedEventCount).toBe(2)
   expect(child.agent.session.snapshotEvents().slice(0, 2)).toEqual(prefix)
   await child.dispose()

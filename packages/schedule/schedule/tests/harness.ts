@@ -1,12 +1,12 @@
 /** Host Schedule tests use real domain storage and an explicit Session resolver. */
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createLiveSession, MemorySessionDataService, unsupportedModel, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Context, Service } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedModel, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
-import type { CreateSessionOptions } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionHeaderMeta, type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionPersistenceRevision, SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
 import Storage, { type KvUnit, type KvUnitDescriptor, type StorageBackend } from '@deepseek-ai/dsh-storage'
@@ -19,7 +19,7 @@ import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-
 import ScheduleService, { type Config } from '../src/index.ts'
 import { scheduleDomain, scheduleTaskSchema, type ScheduleTask } from '../src/storage.ts'
 
-import type { ScheduleCatalogEntry, ScheduleId, ScheduleRecord, ScheduleTarget } from '../src/types.ts'
+import type { ScheduleCatalogEntry, ScheduleId, ScheduleRecord } from '../src/types.ts'
 
 /** Creation, change, and prompt-change time of seeded tasks, earlier than every test clock. */
 export const SEED_TIME = '2000-01-01T00:00:00.000Z'
@@ -83,17 +83,20 @@ export async function harness(options: {
   backend?: StorageBackend
   direct?: true
   sessionController?: false
+  /** Session persistence the composition sees; defaults to a `stat`-only fake. */
+  persistence?: object
   config?: Config
 } = {}) {
   const ctx = new Context()
   options.onContext?.(ctx)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
-  await ctx.plugin(Storage)
+  await ctx.use(SessionStore)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(SystemPrompt, {})
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(Storage)
   const pool = options.pool ?? new MemoryMediaPool()
   const backend = options.backend ?? new MemoryStorageBackend(pool)
   ctx.effect(() => ctx.storage.backend.register('fixture', backend))
@@ -115,7 +118,7 @@ export async function harness(options: {
   }
   const flush = vi.fn(async () => {})
   ctx.on('session/flush', flush)
-  ctx.provide('sessionPersistence', { stat } as never)
+  ctx.provide('sessionPersistence', (options.persistence ?? { stat }) as never)
   await options.beforeService?.(ctx, facility)
   let fiber: Context['fiber']
   if (options.direct) {
@@ -123,7 +126,8 @@ export async function harness(options: {
     await service[Service.init]()
     fiber = ctx.fiber
   } else {
-    fiber = await ctx.plugin(ScheduleService, options.config)
+    fiber = ctx.use(ScheduleService, options.config)
+    await fiber
   }
   const resolveAgent = async (sessionId: SessionId): Promise<Agent> => {
     const controller = ctx.get('sessionController')
@@ -169,13 +173,14 @@ export interface HarnessAgent extends Agent {
  * @param ctx - Services owning the Session.
  * @param id - Unique Session identity within the test Context.
  * @param meta - Optional Session creation metadata, such as subagent lineage.
- * @returns Agent whose follow-up and inject entries are spies.
+ * @returns Agent around a newly published Session whose follow-up and inject entries are spies.
  */
-export function agentFor(ctx: Context, id = 'original', meta?: CreateSessionOptions['meta']): HarnessAgent {
-  const session = ctx.sessions.create(brandString<SessionId>(id), meta === undefined ? undefined : { meta })
+export async function agentFor(ctx: Context, id = 'original', meta?: SessionHeaderMeta): Promise<HarnessAgent> {
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>(id), ...(meta === undefined ? {} : { meta }) })
   return {
     id: session.id, session, ctx: ctx.extend(), options: {}, status: 'idle', model: unsupportedModel(), inbox: unsupportedInbox(),
     followup: vi.fn<(message: UserMessage) => void>(), inject: vi.fn<(message: UserMessage) => void>(),
+    wake: () => {},
     send() {}, steer() {}, cancel() {},
     whenIdle: async () => {}, runMaintenance: operation => operation(new AbortController().signal),
   }
@@ -199,7 +204,7 @@ export function boundTask(sessionId: SessionId, rule: ScheduleRecord, fields: Pa
  * @param fields - Stored fields that replace the seeded defaults.
  * @returns Validated task value.
  */
-export function seededTask(record: ScheduleRecord, target: ScheduleTarget, fields: Partial<ScheduleTask> = {}): ScheduleTask {
+export function seededTask(record: ScheduleRecord, target: ScheduleTask['target'], fields: Partial<ScheduleTask> = {}): ScheduleTask {
   return scheduleTaskSchema.parse({
     record, target, involvedSessionIds: target.kind === 'new' ? [] : [target.sessionId], status: 'active',
     createdAt: SEED_TIME, updatedAt: SEED_TIME,

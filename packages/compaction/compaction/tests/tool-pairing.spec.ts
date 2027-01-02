@@ -1,19 +1,30 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, type ToolCallId , createMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import { compactCheckpointSource, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { Session, type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session-store'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { SessionEvent, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
 }
 
 const SURFACE = { surfaceOp: 'append' as const }
+
+
+async function memoryContext(): Promise<Context> {
+  const ctx = new Context()
+  await ctx.use(MemorySessionDataService)
+  onTestFinished(() => ctx.fiber.dispose())
+  return ctx
+}
 
 function seqOf(session: Session, type: SessionEvent['type'], nth = 0): SessionSeqType {
   return session.snapshotEvents().filter(event => event.type === type)[nth]!.seq
@@ -33,8 +44,8 @@ function after(session: Session, type: SessionEvent['type'], nth = 0): boolean {
   return toolPairingBalancedAfter(session, surfaceSeq(session, seqOf(session, type, nth)))
 }
 
-function closedToolStep(): Session {
-  const session = Session.create(brandString<SessionId>('closed-tool-step'))
+async function closedToolStep(): Promise<Session> {
+  const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('closed-tool-step') })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'go' }],
     source: { kind: 'user' },
@@ -64,8 +75,8 @@ function closedToolStep(): Session {
 }
 
 describe('tool-pairing boundaries', () => {
-  it('classifies closed and open single-call steps', () => {
-    const closed = closedToolStep()
+  it('classifies closed and open single-call steps', async () => {
+    const closed = await closedToolStep()
     expect(before(closed, 'user/message')).toBe(true)
     expect(after(closed, 'user/message')).toBe(true)
     expect(before(closed, 'assistant/message')).toBe(true)
@@ -73,7 +84,7 @@ describe('tool-pairing boundaries', () => {
     expect(before(closed, 'tool/result')).toBe(false)
     expect(after(closed, 'tool/result')).toBe(true)
 
-    const open = Session.create(brandString<SessionId>('open-tool-step'))
+    const open = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('open-tool-step') })
     open.append('assistant/message', {
       turn: 1,
       step: 1,
@@ -89,8 +100,8 @@ describe('tool-pairing boundaries', () => {
     expect(toolPairingBalancedAfter(open, open.surface.nodes[0]!)).toBe(false)
   })
 
-  it('requires every result from a multiple-call assistant message', () => {
-    const session = Session.create(brandString<SessionId>('multiple-calls'))
+  it('requires every result from a multiple-call assistant message', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('multiple-calls') })
     session.append('assistant/message', {
       turn: 1,
       step: 1,
@@ -127,8 +138,8 @@ describe('tool-pairing boundaries', () => {
     expect(after(session, 'tool/result', 1)).toBe(true)
   })
 
-  it('keeps neutral nodes inside an open pair unbalanced and free nodes balanced', () => {
-    const midStep = Session.create(brandString<SessionId>('neutral-mid-step'))
+  it('keeps neutral nodes inside an open pair unbalanced and free nodes balanced', async () => {
+    const midStep = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('neutral-mid-step') })
     midStep.append('assistant/message', {
       turn: 1,
       step: 1,
@@ -156,7 +167,7 @@ describe('tool-pairing boundaries', () => {
     expect(before(midStep, 'user/message')).toBe(false)
     expect(after(midStep, 'user/message')).toBe(false)
 
-    const free = Session.create(brandString<SessionId>('neutral-free'))
+    const free = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('neutral-free') })
     free.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'idle injection' }],
       source: { kind: 'user' },
@@ -167,8 +178,8 @@ describe('tool-pairing boundaries', () => {
 })
 
 describe('tool-pairing surface identity', () => {
-  it('rebuilds after replace and rejects sequences removed from current membership', () => {
-    const session = closedToolStep()
+  it('rebuilds after replace and rejects sequences removed from current membership', async () => {
+    const session = await closedToolStep()
     const staleTail = surfaceSeq(session, seqOf(session, 'tool/result'))
     expect(toolPairingBalancedAfter(session, staleTail)).toBe(true)
 
@@ -188,15 +199,15 @@ describe('tool-pairing surface identity', () => {
     expect(() => toolPairingBalancedAfter(session, staleTail)).toThrow(/surface seq .* not found/)
   })
 
-  it('answers repeated queries from cached balances', () => {
-    const session = closedToolStep()
+  it('answers repeated queries from cached balances', async () => {
+    const session = await closedToolStep()
     const assistant = surfaceSeq(session, seqOf(session, 'assistant/message'))
     expect(toolPairingBalancedAfter(session, assistant)).toBe(false)
     expect(toolPairingBalancedAfter(session, assistant)).toBe(false)
   })
 
-  it('rejects missing seqs before and after, including an empty surface', () => {
-    const session = Session.create(brandString<SessionId>('missing-membership'))
+  it('rejects missing seqs before and after, including an empty surface', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('missing-membership') })
     const missing = SessionSeq(999)
     expect(() => toolPairingBalancedBefore(session, missing)).toThrow(/surface seq 999 not found/)
     expect(() => toolPairingBalancedAfter(session, missing)).toThrow(/surface seq 999 not found/)
@@ -334,7 +345,7 @@ describe('tool-pairing cache refresh', () => {
     expect(eventReads).toBe(7)
   })
 
-  it('rebuilds defensively when a same-generation surface entry count regresses', () => {
+  it('rebuilds defensively when a same-generation surface entry count regresses', async () => {
     const events: SessionEvent[] = [
       {
         type: 'user/message', seq: SessionSeq(0), time: 0,
@@ -350,7 +361,7 @@ describe('tool-pairing cache refresh', () => {
       },
     ]
     const nodes: SessionSeqType[] = [SessionSeq(0), SessionSeq(1)]
-    const session = Session.create(brandString<SessionId>('regressing-surface'), events)
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('regressing-surface'), seed: events })
     const surface = vi.spyOn(session, 'surface', 'get').mockReturnValue({
       nodes, replaceGeneration: 0, contentGeneration: 0, systemNodes: [],
     })
@@ -362,8 +373,8 @@ describe('tool-pairing cache refresh', () => {
 })
 
 describe('tool-pairing corrupt surfaces', () => {
-  it('throws for an orphan result during a rebuild', () => {
-    const session = Session.create(brandString<SessionId>('orphan-rebuild'))
+  it('throws for an orphan result during a rebuild', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('orphan-rebuild') })
     session.append('tool/result', {
       turn: 1, step: 1,
       message: createToolResultMessage({
@@ -375,8 +386,8 @@ describe('tool-pairing corrupt surfaces', () => {
     expect(() => toolPairingBalancedAfter(session, session.surface.nodes[0]!)).toThrow(/no matching tool-call/)
   })
 
-  it('retries an orphan result in an appended tail without committing partial cache state', () => {
-    const session = Session.create(brandString<SessionId>('orphan-tail'))
+  it('retries an orphan result in an appended tail without committing partial cache state', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('orphan-tail') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'safe head' }], source: { kind: 'user' },
     }), SURFACE)
@@ -393,9 +404,9 @@ describe('tool-pairing corrupt surfaces', () => {
     expect(() => toolPairingBalancedAfter(session, session.surface.nodes[1]!)).toThrow(/no matching tool-call/)
   })
 
-  it('throws when a current surface seq has no matching event or indexes the wrong event', () => {
+  it('throws when a current surface seq has no matching event or indexes the wrong event', async () => {
     const missingSeq = SessionSeq(1)
-    const missing = Session.create(brandString<SessionId>('missing-event'))
+    const missing = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('missing-event') })
     missing.append('user/message', createUserMessage({
       content: [], source: { kind: 'user' },
     }), SURFACE)
@@ -406,7 +417,7 @@ describe('tool-pairing corrupt surfaces', () => {
     expect(() => toolPairingBalancedBefore(missing, missingSeq)).toThrow(/no matching session event/)
 
     const mismatchedSeq = SessionSeq(0)
-    const mismatched = Session.create(brandString<SessionId>('mismatched-event'))
+    const mismatched = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('mismatched-event') })
     const event = mismatched.append('user/message', createUserMessage({
       content: [], source: { kind: 'user' },
     }), SURFACE)

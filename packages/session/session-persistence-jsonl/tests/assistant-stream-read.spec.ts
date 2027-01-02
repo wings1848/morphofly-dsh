@@ -11,12 +11,14 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { MessageId, type AssistantStreamRecord } from '@deepseek-ai/dsh-llm'
 import {
   SessionAssistantStreamUnavailableError,
   type SessionHandle,
 } from '@deepseek-ai/dsh-session-persistence'
-import SessionStore from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { generationLogPath, sessionDir } from '../src/format.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
@@ -45,6 +47,7 @@ async function freshRoot(): Promise<string> {
 async function mount(root: string): Promise<Context> {
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.use(MemorySessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
   return ctx
@@ -59,7 +62,7 @@ function streamReader(handle: SessionHandle): NonNullable<SessionHandle['readAss
 
 /** Append one carrying turn; returns the settlement sequence. */
 function appendCarryingTurn(
-  session: ReturnType<Context['sessions']['create']>,
+  session: Session,
   stream: readonly AssistantStreamRecord[],
 ): number {
   session.append('turn/start', { turn: 1 })
@@ -111,7 +114,7 @@ describe('SessionHandle.readAssistantStream', () => {
   it('reads a current settlement sidecar and returns undefined for other events', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
-    const session = ctx.sessions.create(SessionId('current'))
+    const session = await createLiveSession(ctx, { id: SessionId('current') })
     const handle = await ctx.sessionPersistence.create(session.header)
     let settled: number
     try {
@@ -136,7 +139,7 @@ describe('SessionHandle.readAssistantStream', () => {
   it('keeps an empty settlement stream distinguishable from a missing sidecar', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
-    const session = ctx.sessions.create(SessionId('empty'))
+    const session = await createLiveSession(ctx, { id: SessionId('empty') })
     const handle = await ctx.sessionPersistence.create(session.header)
     try {
       const settled = appendCarryingTurn(session, [])
@@ -150,7 +153,7 @@ describe('SessionHandle.readAssistantStream', () => {
   it('refuses a settlement whose sidecar is missing', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
-    const session = ctx.sessions.create(SessionId('missing'))
+    const session = await createLiveSession(ctx, { id: SessionId('missing') })
     const handle = await ctx.sessionPersistence.create(session.header)
     try {
       // An explicit append never carries a stream, so the settlement has no sidecar.
@@ -203,7 +206,7 @@ describe('SessionHandle.readAssistantStream', () => {
     const sessionDirPath = sessionDir(root, undefined, id)
     await expect(readAssistantStream(sessionDirPath, SessionSeq(2), 'none')).resolves.toEqual(STREAM)
     expect((await readdir(sessionDirPath)).sort())
-      .toEqual(['session.lock', 'session.v4.jsonl', 'session.v5.jsonl', 'streams.v1'])
+      .toEqual(['session.v4.jsonl', 'session.v5.jsonl', 'streams.v1'])
     expect((await stat(join(sessionDirPath, 'streams.v1', 's2.jsonl'))).isFile()).toBe(true)
   })
 
@@ -242,7 +245,7 @@ describe('SessionHandle.readAssistantStream', () => {
   it('reports an unreadable sidecar as an unavailable stream', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
-    const session = ctx.sessions.create(SessionId('corrupt-sidecar'))
+    const session = await createLiveSession(ctx, { id: SessionId('corrupt-sidecar') })
     const handle = await ctx.sessionPersistence.create(session.header)
     try {
       const settled = appendCarryingTurn(session, STREAM)

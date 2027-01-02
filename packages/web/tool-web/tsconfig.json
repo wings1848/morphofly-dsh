@@ -32,6 +32,18 @@
     },
     {
       "path": "../web"
+    },
+    {
+      "path": "../../preset/agent-preset-registry"
+    },
+    {
+      "path": "../../credentials/credentials"
+    },
+    {
+      "path": "../../fs/fs"
+    },
+    {
+      "path": "../../attachment/attachment"
     }
   ]
 }

@@ -1,14 +1,7 @@
 /**
- * @deepseek-ai/dsh-web-app — the browser-surface bundle's runtime glue plugin
- * plus the bundle patch (`cordis.patch.yml`, declared by the `dsh.bundle.patch`
- * manifest field). The plugin owns the browser-surface glue: it resolves
- * the built frontend dist (workspace knowledge of this bundle, never user
- * config), mounts the `frontend-static` fallback owner over it, registers the
- * bash-visible web runtime variable, the entry URL lines, and the
- * default-browser handoff, and provides the `webApp` service. An advertised
- * `publicUrl` replaces the published bind-address URL. Non-loopback
- * HTTP binds trigger an exposure warning. App command-line values arrive
- * through the `webStartup` service expressions in the bundle patch.
+ * Mounts the Web frontend and announces its entry URL. A configured publicUrl replaces the bind address in
+ * announcements. Warn on non-loopback HTTP exposure.
+ * @see [Listening, trust, and public deployments](../README.md#listening-trust-and-public-deployments)
  * @module @deepseek-ai/dsh-web-app
  */
 
@@ -213,7 +206,7 @@ export function apply(ctx: Context, config: Config): void {
   /** The advertised root: the canonical `publicUrl`, or the listener's own origin. */
   const appRootUrl = (): string => publicUrl ?? ctx.webServer.getOrigin()
   ctx.provide('webApp', { getAdvertisedUrl: appRootUrl } satisfies WebApp)
-  ctx.plugin(FrontendStatic, { distIndex: internals.resolveDistIndex() })
+  ctx.use(FrontendStatic, { distIndex: internals.resolveDistIndex() })
   if (config.surfaceContext) {
     ctx.inject(['shellEnv'], (runtimeCtx) => {
       runtimeCtx.shellEnv.register({
@@ -232,11 +225,18 @@ export function apply(ctx: Context, config: Config): void {
       lifetime.abort()
       await opening
     }, 'web-app: startup handoff')
+    const root = ctx[Context.root]
+    // The injected server remains accessible while dependents delay our disposer.
+    const stopping = () => lifetime.signal.aborted || !ctx.fiber.isLive || !root.fiber.isLive
     const announceReady = (): void => {
-      if (lifetime.signal.aborted || ctx.get('webServer') === undefined || ANNOUNCED_ROOTS.has(ctx[Context.root])) return
+      if (stopping() || ANNOUNCED_ROOTS.has(root)) return
+      // The launcher can withdraw the server value while the audit is pending.
+      const services: Partial<Context> = ctx
+      const server = services.webServer
+      if (server === undefined) return
       const entries: WebEntryUrl[] = []
-      ctx.emit(ctx.webServer, 'webserver/entry-url', appRootUrl(), entries)
-      ANNOUNCED_ROOTS.add(ctx[Context.root])
+      ctx.emit(server, 'webserver/entry-url', appRootUrl(), entries)
+      ANNOUNCED_ROOTS.add(root)
       if (config.printUrl) {
         for (const entry of entries) console.log(`${entry.label}: ${entry.url}`)
       }
@@ -254,8 +254,8 @@ export function apply(ctx: Context, config: Config): void {
     if (settled === undefined) announceReady()
     else {
       void settled.then(async () => {
-        if (lifetime.signal.aborted) return
-        await auditStartupEntries(ctx[Context.root], 'dsh web', () => {})
+        if (stopping()) return
+        await auditStartupEntries(root, 'dsh web', () => {})
         announceReady()
       }).catch(() => {
         // The Loader/startup audit owns failure diagnostics; failed startup remains unpublished.

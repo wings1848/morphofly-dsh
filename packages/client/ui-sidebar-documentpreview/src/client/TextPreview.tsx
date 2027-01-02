@@ -1,50 +1,51 @@
 /**
- * The text preview's body: a file's content, or the reason it is not showing.
- *
- * Two sources meet here. The standard `useResource` hook gives the file's
- * metadata — its version — and this type's
- * own store holds the content it read through its face. Metadata changes reload
- * the current preview while automatic refresh is enabled. A failed metadata frame — the file gone, its
- * workspace unknown — takes the same bar's place over the pages already loaded,
- * with the same reload. The type's controls, viewer choice, wrap and reload, sit at the end of
- * the path row; the Sidebar's strip carries none of them.
- *
- * Every state renders inside `PreviewFrame`, which places the workspace
- * navigator and its header toggle from the files Factories, in docked and
- * floating panes. Both render empty when unregistered and stay mounted across
- * loading states. A document layer handling Escape calls `preventDefault()` to
- * keep the navigator from also closing.
+ * Renders stored pages against live file metadata. Keep loaded content on metadata failure and hand
+ * directories to the file browser. A document handling Escape must prevent the default so the navigator
+ * stays open.
+ * @see [How it reads](../../README.md#how-it-reads)
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   FileTypeIcon, IconNowrapFillRegular, IconPauseOutlineRegular, IconPlayOutlineRegular,
   IconRefreshOutlineRegular, IconWrapFillRegular, Menu, Tooltip, classifyFileType,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import { pathPartsOf } from '@deepseek-ai/dsh-util-workspace-path'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { pathPartsOf, resolveWorkingDirectory } from '@deepseek-ai/dsh-util-workspace-path'
+import type {} from '@deepseek-ai/dsh-working-directory/types'
+// The `files` page type's parameters travel with an open of that kind.
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-files/client'
 import type { TextInjected } from './face.ts'
-import { emptyFailureRecourse, failureLine } from './failure-line.ts'
+import { revealableDirectory } from './directory-handoff.ts'
+import { EditNotice, SaveConflictDialog, UnsavedDialog } from './EditNotices.tsx'
+import { emptyFailureRecourse, failureLine, namesDirectory } from './failure-line.ts'
 import { LoadingIndicator } from './LoadingIndicator.tsx'
 import { PreviewFrame } from './PreviewFrame.tsx'
 import { hostFileOf } from './rpc.ts'
-import type { TextStore } from './store.ts'
-import type { DocumentContent } from './document/contract.ts'
+import { diskChanged, editPhase, type TextStore } from './store.ts'
+import type { DocumentContent, DocumentEditController, DocumentScrollNavigation } from './document/contract.ts'
 import { binaryDocumentPath, matchingDocumentPreviews } from './document/registry.ts'
 import type { DocumentPreviewDefinition } from './document/registry.ts'
 import { unviewableBinaryPath } from './document/unviewable.ts'
-import { PLAIN_BODY_ID } from './text/index.ts'
+import { CODE_BODY_ID } from './code/index.ts'
 import { clearLineMark, loadedPages, lastLineLoaded, markLine, scrollToLine } from './text/lines.ts'
 import css from './TextPreview.module.css'
 
-export { linesOf, loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
+export { loadedPages, lastLineLoaded, scrollToLine } from './text/lines.ts'
 export type { LoadedPage } from './text/lines.ts'
 
-/** Private registration inputs; the framework binds the registry source to useDocumentPreviews. */
+/** Private registration inputs; the framework binds each `hooks` source to its `use<Name>` hook. */
 export interface TextPreviewInjected extends TextInjected {
-  readonly hooks: { readonly documentPreviews: ObservableSnapshot<readonly DocumentPreviewDefinition[]> }
+  /** Whether opening a resource shows a tab that this Session already has. @param address - complete resource address. */
+  readonly isOpen: (address: string) => boolean
+  readonly hooks: {
+    /** The registered document renderers, bound to `useDocumentPreviews`. */
+    readonly documentPreviews: ObservableSnapshot<readonly DocumentPreviewDefinition[]>
+    /** Whether the `files` page type is registered to show a directory, bound to `useDirectoryPreviews`. */
+    readonly directoryPreviews: ObservableSnapshot<boolean>
+  }
 }
 
 /** The body's composed props: the tab, its navigation, the shared store and face, and copy. */
@@ -66,8 +67,10 @@ export type TextPreviewProps =
  */
 export function TextPreview({
   useTabInfo, useResource, useStore, actions, loadPage, reloadPages,
-  loadAll, reloadAll, prepareRenderer, useDocumentPreviews, renderSlot, renderFactorySlot, t,
-  addResource, setResources, useContextMenu, sessionId,
+  loadAll, reloadAll, prepareRenderer, loadEdit, exitEdit, toggleAutoRefresh,
+  confirmLeave, answerUnsaved, setDirty, cancelSaveConflict, saveEdit, isOpen,
+  useDocumentPreviews, renderSlot, renderFactorySlot, t,
+  addResource, setResources, useContextMenu, sessionId, useDirectoryPreviews, useSession, useProjection,
 }: TextPreviewProps): ReactNode {
   const { tab, panel } = useTabInfo()
   const { getTriggerProps } = useContextMenu()
@@ -82,8 +85,8 @@ export function TextPreview({
     const matched = matchingDocumentPreviews(definitions, file.path)
     if (matched.length > 0 && binaryDocumentPath(definitions, file.path)) return matched
     if (matched.length === 0 && unviewable) return matched
-    const fallback = definitions.find(definition => definition.id === PLAIN_BODY_ID)
-    return fallback === undefined ? matched : [...matched, fallback]
+    const fallback = definitions.find(definition => definition.id === CODE_BODY_ID)
+    return fallback === undefined || matched.includes(fallback) ? matched : [...matched, fallback]
   }, [definitions, file.path, unviewable])
   const selected = candidates.find(candidate => candidate.id === state?.rendererId) ?? candidates[0]
   const mode = selected?.loading
@@ -99,13 +102,16 @@ export function TextPreview({
     set([])
   }, [set, selected?.id])
   const bodyRef = useRef<HTMLDivElement | null>(null)
-  const scrollportRef = useRef<HTMLElement | null>(null)
+  const [scrollport, setScrollport] = useState<HTMLElement | null>(null)
+  const [scrollportRevision, setScrollportRevision] = useState(0)
+  const navigationRef = useRef<DocumentScrollNavigation | undefined>(undefined)
   const storedScrollTopRef = useRef(0)
   const [menuOpen, setMenuOpen] = useState(false)
   const absolutePath = meta.value?.absolutePath ?? current?.complete?.absolutePath
   const displayPath = absolutePath ?? file.path
-  // Contributions that hand the file to the Host wait for its Host path.
-  const fileOwner = absolutePath === undefined ? undefined : { absolutePath }
+  // Contributions that hand the file to the Host wait for its Host path and carry its explicit hostId.
+  const hostField = file.hostId === undefined ? {} : { hostId: file.hostId }
+  const fileOwner = absolutePath === undefined ? undefined : { absolutePath, ...hostField }
   // Every tab of this type is a `file` resource address, so its params are the
   // `file` type's; the union is narrowed on the one field read, not validated.
   const line = navigation.params !== undefined && 'line' in navigation.params ? navigation.params.line : undefined
@@ -117,12 +123,15 @@ export function TextPreview({
   const bindBody = useCallback((body: HTMLDivElement | null): void => {
     const previous = bodyRef.current
     bodyRef.current = body
-    if (scrollportRef.current === null || scrollportRef.current === previous) scrollportRef.current = body
+    setScrollport(current => current === null || current === previous ? body : current)
   }, [])
-  const bindScrollport = useCallback((scrollport: HTMLElement | null): void => {
+  const bindScrollport = useCallback((scrollport: HTMLElement | null, owned?: DocumentScrollNavigation): void => {
     const next = scrollport ?? bodyRef.current
-    scrollportRef.current = next
-    if (next !== null) next.scrollTop = storedScrollTopRef.current
+    setScrollport(next)
+    setScrollportRevision(revision => revision + 1)
+    navigationRef.current = owned
+    if (owned !== undefined) owned.restoreScroll(storedScrollTopRef.current)
+    else if (next !== null) next.scrollTop = storedScrollTopRef.current
   }, [])
 
   // First mount reads the first page; a body coming back to a tab with content
@@ -142,15 +151,21 @@ export function TextPreview({
   // loaded pages. A line navigation not answered yet positions the body itself.
   // Scroll writes preserve every identity here, so they never re-land.
   useEffect(() => {
-    const body = scrollportRef.current
+    const body = scrollport
     if (!hasContent || body === null || state === undefined) return
     if (mode === 'text-pages' && line !== undefined && current?.revision !== navigation.revision) return
-    body.scrollTop = Math.max(body.scrollTop, state.scrollTop)
-    if (mode === 'text-pages' && body.scrollTop + 1 < state.scrollTop && current !== undefined
+    const top = Math.max(body.scrollTop, state.scrollTop)
+    // A renderer-owned scrollport lands after its own layout measurement; its
+    // current height bounds the offset the loaded pages can reach.
+    const owned = navigationRef.current
+    if (owned !== undefined) owned.restoreScroll(top)
+    else body.scrollTop = top
+    const reached = owned === undefined ? body.scrollTop : body.scrollHeight - body.clientHeight
+    if (mode === 'text-pages' && reached + 1 < state.scrollTop && current !== undefined
       && !current.eof && !current.loading && current.failure === undefined && canRead) {
       loadPage(tab.id, file, loadedThrough + 1, signal, meta.value?.version)
     }
-  }, [hasContent, selected?.id, pages, current?.revision])
+  }, [hasContent, selected?.id, pages, current?.revision, scrollport])
 
   // Answer a navigation once: a line the pages do not reach yet loads the next
   // page (again, until the pages cover it or the file ends); a line they hold
@@ -158,7 +173,7 @@ export function TextPreview({
   // anchors answers it without moving. The store remembers the answer, so a
   // remount restores the reader's place instead.
   useEffect(() => {
-    const body = scrollportRef.current
+    const body = scrollport
     if (current === undefined || body === null || current.revision === navigation.revision) return
     if (line === undefined || mode !== 'text-pages' || selected?.sourceLines !== true) {
       actions.navigated(tab.id, navigation.revision)
@@ -170,35 +185,124 @@ export function TextPreview({
       }
       return
     }
-    const row = scrollToLine(body, line)
-    if (row === undefined && line <= loadedThrough) return
-    if (row !== undefined) markLine(body, row, line)
+    if (navigationRef.current !== undefined) {
+      navigationRef.current.revealLine(line)
+    } else {
+      const row = scrollToLine(body, line)
+      if (row === undefined && line <= loadedThrough) return
+      if (row !== undefined) markLine(body, row, line)
+    }
     actions.navigated(tab.id, navigation.revision)
-    // Recorded here as well as by the scroll event, so the store holds the
-    // landing before any later navigation reads it.
-    actions.scrolled(tab.id, body.scrollTop)
+    // A DOM row has landed already, so the store holds it before any later
+    // navigation reads it; a renderer-owned reveal scrolls after its next
+    // measurement, and its scroll event records the landing.
+    if (navigationRef.current === undefined) actions.scrolled(tab.id, body.scrollTop)
   }, [
     navigation.revision, line, loadedThrough, current?.eof, current?.loading, current?.failure, started,
-    selected?.id, mode, file, canRead, meta.value?.version,
+    selected?.id, mode, file, canRead, meta.value?.version, scrollport, scrollportRevision,
   ])
 
   const rendererReload = useCallback((): void => {
     if (canRead && selected !== undefined) prepareRenderer(tab.id, signal, selected.id, meta.value?.version, true)
   }, [canRead, prepareRenderer, tab.id, signal, selected?.id, meta.value?.version])
-  const observedVersion = meta.value?.version
-  const changed = (current?.version !== undefined && observedVersion !== undefined
-    && observedVersion !== current.version && observedVersion !== current.observedVersion)
-    || state?.resourcesDirty === true
-  const reload = useCallback((): void => {
+  const diskVersion = meta.value?.version
+  const edit = state?.edit
+  const editing = edit !== undefined
+  const phase = editPhase(edit)
+  const saving = phase === 'saving'
+  const saveConflict = edit?.saveConflict
+  const outsideChange = edit?.outsideChange === true && saveConflict === undefined
+  const diverged = current?.version !== undefined && diskVersion !== undefined && diskChanged(current, diskVersion)
+  const changed = diverged || state?.resourcesDirty === true
+  const reloadNow = useCallback((): void => {
     if (!canRead) return
-    if (mode === 'text-pages') reloadPages(tab.id, file, signal, observedVersion)
-    else if (mode === 'bytes-complete') reloadAll(tab.id, file, signal, observedVersion)
+    if (editing) loadEdit(tab.id, file, signal, diskVersion, true)
+    else if (mode === 'text-pages') reloadPages(tab.id, file, signal, diskVersion)
+    else if (mode === 'bytes-complete') reloadAll(tab.id, file, signal, diskVersion)
     else rendererReload()
-  }, [canRead, mode, reloadPages, reloadAll, rendererReload, tab.id, file, signal, observedVersion])
+  }, [canRead, editing, mode, loadEdit, reloadPages, reloadAll, rendererReload, tab.id, file, signal, diskVersion])
+  const reload = useCallback((): void => {
+    void (async () => {
+      if (phase !== 'clean' && !(await confirmLeave(tab.id))) return
+      reloadNow()
+    })()
+  }, [phase, confirmLeave, tab.id, reloadNow])
+  const selectViewer = useCallback((id: string): void => {
+    setMenuOpen(false)
+    if (id === selected?.id) return
+    void (async () => {
+      if (phase !== 'clean' && !(await confirmLeave(tab.id))) return
+      exitEdit(tab.id)
+      actions.selected(tab.id, id)
+    })()
+  }, [actions, tab.id, selected?.id, phase, confirmLeave, exitEdit])
+  const navigate = useCallback((address: string): void => {
+    const open = (): void => { tab.actions.openResource(address, { replaceTab: true }) }
+    // The tab that already shows the file comes to the front, so this one stays as it is.
+    if (isOpen(address)) {
+      open()
+      return
+    }
+    void (async () => {
+      if (phase !== 'clean' && !(await confirmLeave(tab.id))) return
+      exitEdit(tab.id)
+      open()
+    })()
+  }, [tab.id, tab.actions, phase, confirmLeave, exitEdit, isOpen])
+  const forceSave = useCallback((): void => { navigationRef.current?.save?.() }, [])
+  const cancelConflict = useCallback((): void => { cancelSaveConflict(tab.id) }, [cancelSaveConflict, tab.id])
+  const keepEditing = useCallback((): void => { answerUnsaved(tab.id, false) }, [answerUnsaved, tab.id])
+  const discard = useCallback((): void => { answerUnsaved(tab.id, true) }, [answerUnsaved, tab.id])
+  const closeViewerMenu = useCallback((): void => { setMenuOpen(false) }, [])
   useEffect(() => tab.actions.bindCommands({ refresh: reload }), [tab.actions, reload])
+  // A link may name a directory, which the Host refuses to read as a file: the
+  // tab hands its place to the file browser, which reveals that folder. When
+  // the browser is already open, the open focuses it and this tab closes. A
+  // folder the browser cannot take — no `files` page registered, another
+  // Session's workspace, or a folder that Session's tree cannot expand to (it
+  // lies outside the tree, is the tree's root itself, or carries a `..`
+  // segment) — keeps this tab and the failure that says what could not be read.
+  const directory = namesDirectory(meta.failure) || namesDirectory(current?.failure)
+  const host = useProjection('workingDirectoryHost') ?? undefined
+  const cwd = resolveWorkingDirectory(useProjection('workingDirectory'), useSession(s => s.cwd))
+  const browsable = useDirectoryPreviews(registered => registered)
+  const handOver = !editing && directory && browsable && revealableDirectory(file, sessionId, host?.cwd ?? cwd, host?.id)
   useEffect(() => {
-    if (state?.autoRefresh && changed && current !== undefined && !current.loading && meta.status === 'live') reload()
-  }, [state?.autoRefresh, changed, current?.loading, meta.status, reload])
+    if (!handOver) return
+    tab.actions.openTab('files', { params: { path: file.path }, replaceTab: true })
+    tab.actions.close()
+  }, [handOver, tab.actions, file])
+  useEffect(() => {
+    if (!editing && state?.autoRefresh && changed && current !== undefined && !current.loading && meta.status === 'live') reloadNow()
+  }, [editing, state?.autoRefresh, changed, current?.loading, meta.status, reloadNow])
+  const replacing = state?.editLoading === 'replace'
+  // A file that is not UTF-8 text offers no edit mode until its metadata reports another version or the reader reloads it.
+  // Metadata may lag behind the bytes that were read, so the version it reported when that read started is compared.
+  const uneditable = !editing && (current?.failure?.code === 'workspace-file/not-text'
+    || (state?.editFailure?.kind === 'not-utf8' && state.editFailure.failedDiskVersion === diskVersion))
+  const editController = useMemo((): DocumentEditController | undefined => {
+    // Metadata may go away while the file is edited, which must not drop the text.
+    if (uneditable || selected?.loading !== 'text-pages' || (!canRead && !editing)) return undefined
+    return {
+      editing, document: edit?.document, dirty: edit?.dirty, saving, loading: replacing,
+      onEnterEdit: () => {
+        // The edited text belongs to this viewer, so one registered later must not take the tab over.
+        actions.selected(tab.id, selected.id)
+        loadEdit(tab.id, file, signal, diskVersion)
+      },
+      onExitEdit: () => {
+        void (async () => {
+          if (phase !== 'clean' && !(await confirmLeave(tab.id))) return
+          exitEdit(tab.id)
+        })()
+      },
+      onDirtyChange: (value) => { setDirty(tab.id, value) },
+      onSave: text => saveEdit(tab.id, file, signal, text),
+    }
+  }, [
+    canRead, selected, editing, uneditable, edit?.document, edit?.dirty, saving, replacing,
+    phase, confirmLeave, actions, loadEdit, exitEdit, setDirty, saveEdit, tab.id, file, signal, diskVersion,
+  ])
   const content = useMemo((): DocumentContent | undefined => {
     if (mode === 'renderer') {
       if (current === undefined) return undefined
@@ -218,13 +322,35 @@ export function TextPreview({
 
   const frame = {
     path: displayPath,
-    pathTrigger: getTriggerProps({ kind: 'file', value: { sessionId, path: displayPath, paneId: panel.id, ...(line === undefined ? {} : { line }) } }),
+    pathTrigger: getTriggerProps({
+      kind: 'file',
+      value: {
+        sessionId: file.sessionId,
+        path: displayPath,
+        paneId: panel.id,
+        ...hostField,
+        ...(line === undefined ? {} : { line }),
+      },
+    }),
     useTabInfo,
     renderFactorySlot,
+    onNavigate: navigate,
   }
   const handoff = fileOwner !== undefined && renderSlot('sidebar.right.tab.document.actions', fileOwner)
 
-  // A known binary suffix with no matching renderer never reads: no plain-text
+  // The tab is on its way to the file browser: it shows the ordinary progress
+  // line rather than the file's failure, which never described what the reader
+  // asked for.
+  if (handOver) {
+    return (
+      <PreviewFrame {...frame} handoff={handoff} data-textpreview-state="directory" data-textpreview-url={tab.contentId}>
+        <div className={css.status}>
+          <LoadingIndicator label={t('loading')} />
+        </div>
+      </PreviewFrame>
+    )
+  }
+  // A known binary suffix with no matching renderer never reads: no code viewer
   // fallback, no viewer control, only the path, the unsupported line, and the
   // contributions that hand the file to the Host.
   if (selected === undefined && unviewable) {
@@ -264,7 +390,7 @@ export function TextPreview({
       data-textpreview-state="text"
       data-textpreview-url={tab.contentId}
       data-document-preview={selected.id}
-      banner={meta.failure !== undefined && hasContent
+      banner={meta.failure !== undefined && hasContent && !outsideChange && saveConflict === undefined
         ? (
           // The file's metadata failed — gone, or its workspace unknown — which
           // outranks a pending change; the pages already read stay under it.
@@ -282,7 +408,7 @@ export function TextPreview({
             </button>
           </p>
         )
-        : changed && (
+        : changed && state.editLoading === undefined && phase === 'clean' && (
           <p className={css.changed} data-textpreview-changed>
             <span>{t('changed')}</span>
             <button
@@ -308,8 +434,8 @@ export function TextPreview({
                 )}
                 items={candidates.map(candidate => ({ id: candidate.id, label: candidate.title() }))}
                 selectedId={selected.id}
-                onSelect={(id) => { actions.selected(tab.id, id); setMenuOpen(false) }}
-                onClose={() => { setMenuOpen(false) }}
+                onSelect={selectViewer}
+                onClose={closeViewerMenu}
                 align="end"
                 portal
                 dense
@@ -328,7 +454,7 @@ export function TextPreview({
                 onClick={() => {
                   actions.toggledWrap(tab.id)
                   // Wrapping reflows the lines under a line mark without resizing its scrollport.
-                  const body = scrollportRef.current
+                  const body = scrollport
                   /* v8 ignore next -- callback refs bind the scrollport during commit, before user input. */
                   if (body !== null) clearLineMark(body)
                 }}
@@ -342,7 +468,7 @@ export function TextPreview({
             <Tooltip label={t(state.autoRefresh ? 'autoRefresh.disable' : 'autoRefresh.enable')} side="bottom" delayMs={500}>
               <button type="button" className={css.tool} aria-label={t('autoRefresh')}
                 aria-pressed={state.autoRefresh} data-textpreview-tool="auto-refresh"
-                onClick={() => { actions.toggledAutoRefresh(tab.id) }}>
+                onClick={() => { toggleAutoRefresh(tab.id) }}>
                 {state.autoRefresh ? <IconPauseOutlineRegular /> : <IconPlayOutlineRegular />}
               </button>
             </Tooltip>
@@ -372,7 +498,7 @@ export function TextPreview({
         data-textpreview-body
         data-textpreview-wrap={state.wrap ? '' : undefined}
         onScrollCapture={(event) => {
-          const body = scrollportRef.current
+          const body = scrollport
           /* v8 ignore next -- callback refs bind the scrollport during commit, before user input. */
           if (body === null) return
           if (event.target !== body) return
@@ -385,12 +511,13 @@ export function TextPreview({
             && body.scrollTop + body.clientHeight >= body.scrollHeight - 1) loadNext()
         }}
       >
+        <EditNotice t={t} outsideChange={outsideChange} />
         {mode !== 'renderer' && !hasContent && current?.failure === undefined && (
           <LoadingIndicator label={t('loading')} />
         )}
         {content !== undefined && renderSlot('sidebar.right.tab.document', {
           resourceAddress: tab.contentId, content, wrap: state.wrap, scrollportRef: bindScrollport,
-          addResource: add, setResources: set,
+          addResource: add, setResources: set, edit: editController,
         }, {
           entryKey: selected.id, hookContext: useTabInfo,
           fallback: <p className={css.statusLine}>{t('rendererUnavailable', { name: selected.title() })}</p>,
@@ -445,6 +572,11 @@ export function TextPreview({
           </button>
         )}
       </div>
+      <UnsavedDialog t={t} open={tab.visible && phase !== 'clean' && edit?.asking === true} onCancel={keepEditing} onDiscard={discard} />
+      <SaveConflictDialog
+        t={t} open={tab.visible && saveConflict !== undefined} deleted={saveConflict === 'deleted'}
+        onCancel={cancelConflict} onForceSave={forceSave}
+      />
     </PreviewFrame>
   )
 }

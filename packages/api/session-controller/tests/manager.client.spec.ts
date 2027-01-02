@@ -9,7 +9,7 @@ import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
+import { ok, streamHandle, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import {
   createClientTest, type ClientTestFixtures, webApp,
 } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-session-title/client'
 import { SessionManager } from '../src/client/sessions/manager.ts'
 import { ClientSessions } from '../src/client/sessions/service.ts'
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
-import type { SessionProjectionHints } from '../src/types.ts'
+import type { SessionProjectionHints, SessionSearchFrame } from '../src/types.ts'
 import { entries, plainTurn } from './event-script.client.ts'
 import { FOLLOW, err, followScript, sessionWorld } from './remote/session.client.ts'
 
@@ -39,6 +39,18 @@ type SummaryOver = Partial<{
 
 function summary(sessionId: SessionId, over: SummaryOver = {}) {
   return { agentAvailable: true, sessionId, updatedAt: 100, running: false, blank: false, ...over }
+}
+
+
+/** The Host's release notification for a stored Session: its row re-listed cold. */
+function released(manager: SessionManager, sessionId: SessionId): void {
+  const row = manager.getListSnapshot().items.find(item => item.sessionId === sessionId)
+  if (row === undefined) throw new Error(`no listed row for ${sessionId}`)
+  manager.handleSessionAdded(summary(sessionId, {
+    running: false, agentAvailable: false, updatedAt: row.updatedAt, blank: row.blank,
+    ...(row.origin === 'subagent' ? { origin: row.origin } : {}),
+    ...(row.parentSessionId === undefined ? {} : { parentSessionId: row.parentSessionId }),
+  }))
 }
 
 function makeManager(
@@ -213,6 +225,18 @@ describe('SessionManager instances', () => {
 
       expect(manager.getListSnapshot().items[0]).toMatchObject({ blank: true, running: false })
     }
+  })
+
+  it('keeps a durable subagent row on release and drops it on permanent deletion', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.handleSessionAdded(summary(S1, { origin: 'subagent', parentSessionId: S2 }))
+
+    released(manager, S1)
+    expect(manager.getListSnapshot().items).toEqual([expect.objectContaining({ sessionId: S1, running: false })])
+
+    manager.handleSessionRemoved(S1)
+    expect(manager.getListSnapshot().items).toEqual([])
   })
 
   it('retains running observations after re-addition while an older list response is pending', async ({ mock, remote }) => {
@@ -701,36 +725,19 @@ describe('list lifecycle', () => {
   })
 })
 
-describe('search', () => {
-  it('returns bounded Host results and forwards the caller signal', async ({ mock, remote }) => {
-    remote.session.search.mockResolvedValue(ok({
-      items: [{ sessionId: S1, snippet: 'matching excerpt' }],
-      hasMore: true,
-    }))
+describe('searchStream', () => {
+  it('returns the Host stream for the request and caller signal', ({ mock, remote }) => {
+    const frames = streamHandle((async function* (): AsyncGenerator<SessionSearchFrame> {
+      yield { type: 'matches', items: [{ sessionId: S1, field: 'response', snippet: 'matching excerpt', highlights: [{ start: 0, end: 8 }] }] }
+      yield { type: 'done', hasMore: true, available: true, complete: true }
+    })())
+    remote.session.searchStream.mockReturnValue(frames)
     const manager = makeManager(mock, remote)
     const signal = new AbortController().signal
+    const request = { query: 'exact phrase', archived: 'include' } as const
 
-    await expect(manager.search('exact phrase', signal)).resolves.toEqual({
-      ok: true,
-      value: {
-        items: [{ sessionId: S1, snippet: 'matching excerpt' }],
-        hasMore: true,
-      },
-    })
-    expect(remote.session.search).toHaveBeenCalledExactlyOnceWith({ query: 'exact phrase' }, signal)
-  })
-
-  it('preserves business errors and propagates a non-Remote throw', async ({ mock, remote }) => {
-    const manager = makeManager(mock, remote)
-    remote.session.search.mockResolvedValue(err(new RemoteError('gateway/internal', 'index unavailable', {})))
-    const signal = new AbortController().signal
-    await expect(manager.search('first', signal)).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'gateway/internal', message: 'index unavailable' },
-    })
-
-    remote.session.search.mockRejectedValue(new Error('wire down'))
-    await expect(manager.search('second', signal)).rejects.toThrow('wire down')
+    expect(manager.searchStream(request, signal)).toBe(frames)
+    expect(remote.session.searchStream).toHaveBeenCalledExactlyOnceWith(request, signal)
   })
 })
 
@@ -753,6 +760,30 @@ describe('Host Remote event routing', () => {
     expect(manager.getListSnapshot().items).toHaveLength(0)
     expect(session.getSnapshot().removed).toBe(true)
     expect(manager.get(S1)).toBe(session) // resident-instance rule survives removal
+  })
+
+  it('clears removal when the Host lists the Session again', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.handleSessionAdded(summary(S1))
+    const session = manager.get(S1)
+
+    manager.handleSessionRemoved(S1)
+    manager.handleSessionAdded(summary(S1))
+    expect(session.getSnapshot().removed).toBe(false)
+
+    manager.handleSessionRemoved(S1)
+    remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+    await manager.refreshList()
+    expect(session.getSnapshot().removed).toBe(false)
+
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    remote.session.list.mockReturnValueOnce(response.promise)
+    const refresh = manager.refreshList()
+    manager.handleSessionRemoved(S1)
+    response.resolve(ok({ items: [summary(S1)] }))
+    await refresh
+    expect(session.getSnapshot().removed).toBe(true)
   })
 })
 
@@ -837,7 +868,7 @@ describe('subagent catalogs', () => {
     })
     expect(remote.session.list).toHaveBeenCalledOnce()
     expect(remote.session.projections).not.toHaveBeenCalled()
-    expect(mock.log.requests('session/page')).toEqual([])
+    expect(mock.log.requests('session/events')).toEqual([])
   })
 
   it('keeps a catalog-discovered child address across identity resolution and status frames', async ({ mock, remote, start }) => {
@@ -889,7 +920,7 @@ describe('subagent catalogs', () => {
         turnWindow: { minMessages: 50, minTurns: 2 },
       },
     ])
-    expect(mock.log.requests('session/page')).toEqual([])
+    expect(mock.log.requests('session/events')).toEqual([])
     expect(remote.subagents.prompt.mock.calls.map(([request]) => request)).toEqual([
       {
         requestId: expect.any(String) as unknown as string,
@@ -899,7 +930,7 @@ describe('subagent catalogs', () => {
         clientTimeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
       },
     ])
-    expect(mock.log.requests('session/page')).toEqual([])
+    expect(mock.log.requests('session/events')).toEqual([])
     expect(remote.session.prompt.mock.calls.map(([request]) => request)).toEqual([])
     const listCalls = remote.session.projections.mock.calls.map(([request]) => request).length
     manager.handleSessionStatus(S2, false)
@@ -908,7 +939,7 @@ describe('subagent catalogs', () => {
     })
     expect(remote.session.projections.mock.calls.map(([request]) => request)).toHaveLength(listCalls)
 
-    manager.handleSessionRemoved(S2)
+    released(manager, S2)
     expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)).toMatchObject({
       origin: 'subagent', parentSessionId: S1, running: false,
     })
@@ -1122,7 +1153,7 @@ describe('subagent catalogs', () => {
         { key: 'subagentCatalog', val: [{ id: S2, createdAt: 1, mode: 'one-shot' }] },
       ],
     })
-    manager.handleSessionRemoved(S2)
+    released(manager, S2)
     expect(manager.getListSnapshot().items[0]).toMatchObject({ title: 'finished child', running: false })
     expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)?.running).toBe(false)
   })
@@ -1158,6 +1189,20 @@ describe('subagent catalogs', () => {
     await read
     expect(manager.getListSnapshot().items.some(item => item.sessionId === S1)).toBe(false)
     expect(remote.session.projections.mock.calls.map(([request]) => request)).toHaveLength(1)
+  })
+
+  it('aborts the projection read of a released durable subagent and keeps its row', async ({ mock, remote }) => {
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.projections>>>()
+    remote.session.projections.mockImplementation(() => response.promise)
+    const manager = makeManager(mock, remote)
+    manager.handleSessionAdded(summary(S2, { origin: 'subagent', parentSessionId: S1 }))
+    const read = manager.refreshProjections(S2)
+    const signal = remote.session.projections.mock.calls[0]?.[1]
+    released(manager, S2)
+    expect(signal?.aborted).toBe(true)
+    response.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: {} }))
+    await read
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)).toMatchObject({ origin: 'subagent', running: false })
   })
 
   it('represents a missing parent as an empty unavailable catalog', async ({ mock, remote }) => {
@@ -1543,13 +1588,13 @@ describe('connected generation', () => {
     const openedSession = manager.get(S1)
     await openedSession.open()
     manager.get(S2) // instantiated but never opened
-    const historyCallsBefore = remote.session.page.mock.calls.length
+    const historyCallsBefore = remote.session.events.mock.calls.length
     manager.handleConnected()
     await vi.waitFor(() => {
       expect(remote.session.list).toHaveBeenCalledOnce()
     })
     expect(remote.session.follow).toHaveBeenCalledOnce()
-    expect(remote.session.page).toHaveBeenCalledTimes(historyCallsBefore)
+    expect(remote.session.events).toHaveBeenCalledTimes(historyCallsBefore)
   })
 
   it('retains the durable parent address and refreshes that parent across reconnect', async ({ mock, remote }) => {

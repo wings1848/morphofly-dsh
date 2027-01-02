@@ -10,7 +10,7 @@ import { SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import type { PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { UserContentAttachment, UserContentData, UserContentInput } from '../src/client/contract/slots.ts'
 import { UserContent } from '../src/client/chat/UserContent.tsx'
 import { en, NS, zh } from '../src/client/locale.ts'
@@ -35,11 +35,18 @@ const file: FileAttachmentRef = {
   attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`), name: 'notes.txt', bytes: 23,
 }
 const durable: UserContentAttachment = { type: 'image', image: { attachment: image } }
+/** The name the image Slot probe prints for one image. */
+function sourceName(source: Extract<UserContentAttachment, { type: 'image' }>['image']): string | undefined {
+  if ('attachment' in source) return source.attachment.name
+  return 'preview' in source ? source.preview.name : source.remote.name
+}
+
 const preview: UserContentAttachment = {
   type: 'image', image: { preview: { url: 'blob:local-preview', name: 'preview.png', width: 4, height: 3 } },
 }
 const filePart: UserContentAttachment = { type: 'file', file }
 const empty: UserContentData = { text: '', attachments: [], extraBlocks: [] }
+const USER_STACK = '[data-slot="root"] > [data-slot-factory="conversation.chat.user.content"]:only-child > :only-child'
 type RenderSeats = PropsRenderSlots<'conversation.approval.detail'> & PropsRenderFactories
 
 async function bench() {
@@ -65,7 +72,7 @@ async function bench() {
       userText.register(rule)
     }
     ctx.slots.registerFactory({
-      name: 'conversation.user.text', scope: 'session',
+      name: 'conversation.user.text', scope: 'session', inline: true,
       children: { 'conversation.user.text.node': { kind: 'keyed', scope: 'session', inline: true } },
       inject: (): UserTextInjected => ({
         hooks: { userTextRevision: {
@@ -87,7 +94,7 @@ async function bench() {
       imageCalls.push(props)
       const source = props.images[0]
       if (source === undefined) throw new Error('User content must pass one image to the image Slot')
-      const name = 'attachment' in source ? source.attachment.name : source.preview.name
+      const name = sourceName(source)
       return <span data-testid="image" data-session={props.sessionId}
         data-current-session={props.useSession(snapshot => snapshot.sessionId)}>{name}</span>
     }))
@@ -133,9 +140,7 @@ describe('user Content Factory', () => {
     const view = b.render(b.factory({ content: { ...empty, text }, facts: {}, loadImage: b.loadImage }))
     const textNode = view.getByText('**literal user text** second line')
     expect(textNode.textContent).toBe(text)
-    const root = view.container.querySelector('[data-slot="root"]')
-    expect(textNode.closest('div')?.parentElement).toBe(root?.firstElementChild)
-    expect(root?.children).toHaveLength(1)
+    expect(textNode.closest('[data-message-bubble]')?.matches(`${USER_STACK} > [data-message-bubble]:only-child`)).toBe(true)
     expect(view.container.querySelector('strong, time, [role="status"], [data-pending-steering], [data-submission-echo]')).toBeNull()
     expect(view.queryAllByRole('button')).toHaveLength(0)
     expect(view.container.querySelector('[data-message-attachments]')).toBeNull()
@@ -177,7 +182,7 @@ describe('user Content Factory', () => {
     expect(view.getAllByTestId('image')).toHaveLength(1)
     expect(b.imageCalls[0]).toMatchObject({ compact, align: 'end', loadImage: b.loadImage })
     expect(view.queryAllByRole('button')).toHaveLength(0)
-    expect(view.container.querySelector('[data-slot="root"]')?.firstElementChild?.children).toHaveLength(1)
+    expect(view.container.querySelector(`${USER_STACK} > [data-message-attachments]:only-child`)).not.toBeNull()
   })
 
   it('reuses one prepared value in unrelated parents while nested images inherit each Session', async () => {
@@ -246,9 +251,7 @@ describe('user Content Factory', () => {
     const b = await bench()
     const view = b.render(b.factory({ content: empty, facts: {}, loadImage: b.loadImage }))
     expect(view.container.textContent).toBe('')
-    const root = view.container.querySelector('[data-slot="root"]')
-    expect(root?.children).toHaveLength(1)
-    expect(root?.firstElementChild?.children).toHaveLength(0)
+    expect(view.container.querySelector(`${USER_STACK}:empty`)).not.toBeNull()
     expect(view.container.querySelector('[data-message-attachments]')).toBeNull()
     expect(view.queryAllByRole('button')).toHaveLength(0)
     expect(b.imageCalls).toHaveLength(0)

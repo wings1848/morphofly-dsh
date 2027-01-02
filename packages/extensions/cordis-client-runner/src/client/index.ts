@@ -1,13 +1,7 @@
 /**
- * Dynamic-package runner, browser half: the load engine that turns one browser
- * half's source into a live cordis plugin (closure → guard → module table →
- * loader entry, ./runtime.ts), plus the retract announcement that unloads it.
- *
- * Nothing loads on activation: this page holds no dynamic package until a
- * dispatch arrives, and a dispatch only follows a model `cordis_run` or a user
- * pressing a card's start control. A refresh therefore starts clean by design —
- * host process memory still holds the definition, the page simply does not run
- * it until asked again.
+ * Loads a dynamic browser plugin only on explicit dispatch and unloads it on retraction. Refreshing the
+ * page never restarts definitions retained by the Host.
+ * @see [Lifecycle boundaries](../../README.md#lifecycle-boundaries)
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -16,8 +10,8 @@ import type {
   ApprovalRequestId, CordisDynamicPluginId, DynamicCordisInvokeResult,
   DynamicCordisInventoryRow,
 } from '@deepseek-ai/dsh-api-remotes/client'
-import type { ClientModuleSystem } from '@deepseek-ai/dsh-client-modules/client'
-import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-modules/client'
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 // The Client Remote assembly is the one place the two planes meet: it mounts the
 // `dynamicCordisRunner` namespace and re-exports its payload vocabulary, so this
@@ -178,7 +172,7 @@ export const name = 'cordis-client-runner'
  * namespace parks this plugin until the host side exists, so a page never loads
  * a browser half whose host half it could not reach.
  */
-export const inject = ['loader', 'modules', 'slots', 'remote', 'remote.dynamicCordisRunner']
+export const inject = ['loader', 'modules', 'slots', 'remote', 'remote:dynamicCordisRunner']
 
 /**
  * Client plugin body: build the runner and subscribe the dispatch family.
@@ -205,8 +199,8 @@ export function apply(ctx: Context): void {
   const runner = new DynamicCordisPackageRunner({
     ctx,
     loader: ctx.loader,
-    modules: ctx.get('modules') as ClientModuleSystem,
-    slots: ctx.get('slots') as SlotRegistry,
+    modules: ctx.modules,
+    slots: ctx.slots,
     invoke: async (pluginId, pluginRunId, method, args) => {
       // Model-authored arguments reach this boundary untyped; the namespace's
       // generated codec is what validates them as JSON, and its rejection is a
