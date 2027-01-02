@@ -100,7 +100,7 @@ if (lock !== undefined) {
 阅读以下页面，了解这把锁的使用方和它所依赖的部分。
 
 - [JSONL Session 持久化](../../session/session-persistence-jsonl/README.zh.md)——写句柄打开期间为每个 Session 持有一把锁。
-- [SQLite Session 持久化](../../session/session-persistence-sqlite/README.zh.md)——为其 Session 产物和旧数据导入持有同一把锁。
+- SQLite Session 持久化*（本 fork 尚未移植至 V5，暂已移除）*——为其 Session 产物和旧数据导入持有同一把锁。
 - [原生系统 addon](../../../native/system/README.zh.md)——提供异步的 `flock(2)` 调用。
 - [原子文件写入](../atomic-write/README.zh.md)——`withFileLock`，用于一次读-修改-写入循环的等待式锁。
 - [util 分组地图](../README.zh.md)——本包所属的工具包家族。

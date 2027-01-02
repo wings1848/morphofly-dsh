@@ -117,7 +117,7 @@ kind: "package-reference"
 
 - [会话搜索子系统参考](../../../docs/subsystems/session-search.zh.md)——请求与结果类型。
 - [独立会话搜索架构决策](../../../.agents/notes/implemented/architecture/2026-12-08-standalone-session-search-service.zh.md)——为何搜索保留自己的索引。
-- [JSONL 会话持久化](../../session/session-persistence-jsonl/README.zh.md)与 [SQLite 会话持久化](../../session/session-persistence-sqlite/README.zh.md)——提供方通过持久化服务读取的两种后端。
+- [JSONL 会话持久化](../../session/session-persistence-jsonl/README.zh.md)与 SQLite 会话持久化（本 fork 尚未移植至 V5，暂已移除）——提供方通过持久化服务读取的后端。
 
 -----
 

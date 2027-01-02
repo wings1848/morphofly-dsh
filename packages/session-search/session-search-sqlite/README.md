@@ -117,7 +117,7 @@ Measured on one machine with the index current. A JSONL root of 3,315 Session lo
 
 - [Session Search subsystem reference](../../../docs/subsystems/session-search.md) — request and result types.
 - [Standalone session search architecture](../../../.agents/notes/implemented/architecture/2026-12-08-standalone-session-search-service.md) — why search keeps its own index.
-- [JSONL Session persistence](../../session/session-persistence-jsonl/README.md) and [SQLite Session persistence](../../session/session-persistence-sqlite/README.md) — two persistence backends the provider reads through the service.
+- [JSONL Session persistence](../../session/session-persistence-jsonl/README.md) and SQLite Session persistence (removed in this fork while unported to V5) — persistence backends the provider reads through the service.
 
 -----
 

@@ -18,7 +18,7 @@ Status: rejected — the fork cannot publish upstream's npm scope, and signed de
 
 **发布一个依赖上游 `@deepseek-ai/dsh` 的瘦包装包。** 这个发行版的改动——空闲 Agent 释放以及计划中的会话格式 V5——都在工作区各包内部，包装包无法承载；发布未打补丁的上游包又会让发行版名不副实。否决。
 
-**构建签名的桌面安装包。** 桌面应用的既有决策只为 `mac-arm64`、`mac-x64`、`win-x64` 打包，且其发布通道要求 macOS 的 Apple Developer 公证凭据、Windows 的 EV 代码签名证书与硬件 token，以及发布上传目标（[桌面打包与更新](../../implemented/architecture/2026-08-25-electron-desktop-packaging-and-updates.zh.md)）。fork 这些都没有；签名构建本来就是喂给它自己的更新通道，而不是 GitHub Release 附件。否决。
+**构建签名的桌面安装包。** 桌面应用的既有决策只为 `mac-arm64`、`mac-x64`、`win-x64` 打包，且其发布通道要求 macOS 的 Apple Developer 公证凭据、Windows 的 EV 代码签名证书与硬件 token，以及发布上传目标（[桌面打包与更新](../../archived/architecture/2026-08-25-electron-desktop-packaging-and-updates.md)）。fork 这些都没有；签名构建本来就是喂给它自己的更新通道，而不是 GitHub Release 附件。否决。
 
 **在托管 runner 上构建未签名桌面安装包。** 不需要凭据即可实现，但会多出一条每次同步上游都要重新验证的发布通道；而唯一的桌面使用者是所有者本人，他本来就能通过服务器上的 Web UI 达到同样效果。上游根本没有 Linux 桌面打包目标，做 Linux 还得新增打包目标。暂不值得这份维护成本。
 

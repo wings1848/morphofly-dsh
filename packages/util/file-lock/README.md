@@ -100,7 +100,7 @@ Release closes the descriptor and keeps the file. Removing it would let a later 
 Read these pages for the consumers of the lock and the parts it is built from.
 
 - [JSONL Session persistence](../../session/session-persistence-jsonl/README.md) — holds one lock per Session while a write handle is open.
-- [SQLite Session persistence](../../session/session-persistence-sqlite/README.md) — holds the same lock for its Session artifacts and legacy import.
+- SQLite Session persistence *(removed in this fork while unported to V5)* — holds the same lock for its Session artifacts and legacy import.
 - [Native system addon](../../../native/system/README.md) — supplies the asynchronous `flock(2)` call.
 - [Atomic file writes](../atomic-write/README.md) — `withFileLock`, the waiting lock for one read-modify-write cycle.
 - [util group map](../README.md) — the utility family this package belongs to.
