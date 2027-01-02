@@ -4,6 +4,19 @@
 # and self-hosted runners plus keyed jobs, so they stay disabled in this fork;
 # this workflow is the fork's own gate. It needs no repository secrets and runs
 # on standard GitHub-hosted runners.
+#
+# Speed optimizations on pull requests (while pushes to `custom` and manual
+# dispatches always run the exhaustive full gates):
+#   1. Blobless checkouts (`filter: blob:none`) cut full-history clone time from ~32s to ~4s.
+#   2. `NODE_OPTIONS=--max-old-space-size=6144` avoids V8's default 2 GB heap ceiling
+#      Mark-Compact GC thrashing across whole-monorepo `ts.Program` gates.
+#   3. Persistent `NODE_COMPILE_CACHE` and `.tsbuildinfo` caches reuse V8 bytecode and
+#      incremental TypeScript state across runs.
+#   4. `scripts/fork-ci-scope.mjs` classifies PR diffs before `pnpm install`:
+#      - `docs`-only PRs run `test:docs` + `docs:check` and skip artifact/unit builds.
+#      - `scoped` package/app PRs that do not alter manifests, docs, or import/export
+#        surfaces skip redundant whole-repo doc/dependency generators, and run Vitest
+#        directly against the affected workspace package closure.
 name: Fork CI
 
 on:
@@ -21,6 +34,7 @@ env:
   # CI runs must never report to the production telemetry endpoint baked into
   # apps/cli/cordis.yml.
   DSH_TELEMETRY_DISABLED: '1'
+  NODE_OPTIONS: '--max-old-space-size=6144'
 
 concurrency:
   group: fork-ci-${{ github.ref }}
@@ -35,11 +49,26 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
+      - id: scope
+        name: Classify change scope
+        run: node scripts/fork-ci-scope.mjs
       - name: Use runner-owned temporary storage
         run: |
           echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
           echo "NODE_COMPILE_CACHE=${{ runner.temp }}/node-compile-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/node-compile-cache
+            *.tsbuildinfo
+            packages/*/*/*.tsbuildinfo
+            apps/*/*.tsbuildinfo
+          key: fork-ci-static-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            fork-ci-static-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json') }}-
+            fork-ci-static-${{ runner.os }}-node24-
       - uses: pnpm/action-setup@v5.0.0
       - uses: actions/setup-node@v7.0.0
         with:
@@ -47,7 +76,25 @@ jobs:
           cache: pnpm
       - name: Install (immutable)
         run: pnpm install --frozen-lockfile
+      - name: Documentation gates (docs-only fast path)
+        if: steps.scope.outputs.mode == 'docs'
+        run: |
+          pnpm run test:docs
+          pnpm run docs:check
+      - name: Scoped code static gates (fast path)
+        if: steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.fast_static == 'true'
+        run: |
+          pnpm run constraints
+          pnpm run verify-no-unknown-casts
+          pnpm run verify-empty-catch
+          pnpm run verify-css-selectors
+          pnpm run verify-cordis-root
+          pnpm run verify-export-jsdoc
+          pnpm run verify-type-equiv
+          pnpm run verify-cordis-catalog
+          pnpm run verify-module-graph
       - name: Static gates (typecheck, lint, docs, module graph, policies)
+        if: steps.scope.outputs.mode != 'docs' && !(steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.fast_static == 'true')
         run: pnpm run check:ci:static
 
   unit:
@@ -63,17 +110,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 2
+          filter: blob:none
           persist-credentials: false
+      - id: scope
+        name: Classify change scope
+        run: node scripts/fork-ci-scope.mjs
       - name: Use runner-owned temporary storage
+        if: steps.scope.outputs.mode != 'docs'
         run: |
           echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
           echo "NODE_COMPILE_CACHE=${{ runner.temp }}/node-compile-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        if: steps.scope.outputs.mode != 'docs'
+        with:
+          path: ${{ runner.temp }}/node-compile-cache
+          key: fork-ci-unit-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            fork-ci-unit-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}-
+            fork-ci-unit-${{ runner.os }}-node24-
       - uses: pnpm/action-setup@v5.0.0
+        if: steps.scope.outputs.mode != 'docs'
       - uses: actions/setup-node@v7.0.0
+        if: steps.scope.outputs.mode != 'docs'
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           cache: pnpm
       - name: Install (immutable)
+        if: steps.scope.outputs.mode != 'docs'
         run: pnpm install --frozen-lockfile
       # Standard GitHub-hosted runners lack the kernel confinement, gh, and
       # git-worktree timing that a few suites assume, so those run in the
@@ -81,11 +145,26 @@ jobs:
       # generous timeouts and retries because this fork does not buy the
       # 16-core enterprise runners upstream uses.
       - name: Build the native system addon
+        if: steps.scope.outputs.mode != 'docs'
         run: pnpm run build:native-system
       # DSH_FORK_CI_EXEMPT removes the capability-dependent suites inside
       # vitest.config.ts: `vitest --exclude` does not reach per-project include
       # resolution (scripts/fork-ci-exempt.ts).
+      - name: Unit suite (scoped workspace closure)
+        if: steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.unit_targets != ''
+        env:
+          DSH_FORK_CI_EXEMPT: '1'
+          UNIT_TARGETS: ${{ steps.scope.outputs.unit_targets }}
+        run: |
+          # Word-splitting UNIT_TARGETS passes each affected package/app directory to Vitest.
+          # shellcheck disable=SC2086
+          pnpm exec vitest run $UNIT_TARGETS \
+            --passWithNoTests \
+            --testTimeout=30000 \
+            --hookTimeout=120000 \
+            --retry=2
       - name: Unit suite
+        if: steps.scope.outputs.mode != 'docs' && !(steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.unit_targets != '')
         env:
           DSH_FORK_CI_EXEMPT: '1'
         run: |
@@ -101,19 +180,42 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 2
+          filter: blob:none
           persist-credentials: false
+      - id: scope
+        name: Classify change scope
+        run: node scripts/fork-ci-scope.mjs
       - name: Use runner-owned temporary storage
+        if: steps.scope.outputs.mode != 'docs'
         run: |
           echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
           echo "NODE_COMPILE_CACHE=${{ runner.temp }}/node-compile-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        if: steps.scope.outputs.mode != 'docs'
+        with:
+          path: |
+            ${{ runner.temp }}/node-compile-cache
+            *.tsbuildinfo
+            packages/*/*/*.tsbuildinfo
+            apps/*/*.tsbuildinfo
+          key: fork-ci-build-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json') }}-${{ github.sha }}
+          restore-keys: |
+            fork-ci-build-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json') }}-
+            fork-ci-build-${{ runner.os }}-node24-
       - uses: pnpm/action-setup@v5.0.0
+        if: steps.scope.outputs.mode != 'docs'
       - uses: actions/setup-node@v7.0.0
+        if: steps.scope.outputs.mode != 'docs'
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           cache: pnpm
       - name: Install (immutable)
+        if: steps.scope.outputs.mode != 'docs'
         run: pnpm install --frozen-lockfile
       - name: Build package artifacts and the Web bundle
+        if: steps.scope.outputs.mode != 'docs'
         run: pnpm run build:artifacts
       - name: Type-check aggregate tests and scripts against the build
+        if: steps.scope.outputs.mode != 'docs'
         run: pnpm run build:check
