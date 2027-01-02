@@ -1,17 +1,7 @@
 /**
- * MCP client bridge plugin: connects to an external MCP server and registers
- * its tools on `ctx.tools` under server-qualified public names
- * (`mcp__<serverName>__<rawName>`). Each plugin instance connects to one MCP
- * server; load multiple instances in `cordis.yml` for multiple servers. A
- * plugin that manages servers, such as the MCP manager, creates its own
- * `McpClientHost` to validate, mount, probe, and authorize them.
- *
- * Namespace plugin (named exports, no default export). Lifecycle is
- * effect-scoped: disposal disconnects from the server, unregisters all tools,
- * and releases the `serverName` namespace reservation. HMR hot-swaps by
- * disposing the old instance and creating a new one; identical `serverName`
- * reproduces identical public tool names.
- *
+ * Connects one MCP server per plugin instance. Disposal disconnects it and releases both its tools and
+ * server name so a replacement can reuse the same public names.
+ * @see [Tool naming and coexistence](../README.md#tool-naming-and-coexistence)
  * @module @deepseek-ai/dsh-mcp-client
  */
 
@@ -86,7 +76,7 @@ export interface StdioConfig {
   expandTemplates: boolean
   /** Fail plugin activation when the initial connection or tool synchronization fails. */
   failOnStartupError: boolean
-  /** Maximum UTF-8 bytes of attributed server instructions (default 32768). */
+  /** Maximum UTF-8 bytes of attributed server instructions; longer instructions are cut to fit (default 32768). */
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
@@ -122,7 +112,7 @@ export interface StreamableHttpConfig {
   expandTemplates: boolean
   /** Fail plugin activation when the initial connection or tool synchronization fails. */
   failOnStartupError: boolean
-  /** Maximum UTF-8 bytes of attributed server instructions (default 32768). */
+  /** Maximum UTF-8 bytes of attributed server instructions; longer instructions are cut to fit (default 32768). */
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
   reconnect?: ReconnectConfig
@@ -181,7 +171,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (!config.expandTemplates && !(config.transport === 'streamable-http' && config.oauth !== undefined)) ctx.logger.warn(error)
     })
     return () => {
-      if (ctx.fiber.uid === null) status.detach()
+      if (ctx.fiber.isDisposed) status.detach()
       names.delete(config.serverName)
     }
   }, 'mcp-client.serverName')
@@ -195,13 +185,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const connection = startConnection(ctx, config, reconnect, status, oauth)
   let stopping: Promise<void> | undefined
   const dispose = (): Promise<void> => stopping ??= connection.dispose()
-  // Cordis announces unload before awaiting an unfinished apply(). Closing
-  // the transport here releases startup requests that are still awaiting a reply.
-  // oxlint-disable-next-line typescript/no-misused-promises -- Cordis contains observer failures; the effect also awaits this promise.
-  ctx.on('internal/plugin', (fiber) => {
-    if (fiber !== ctx.fiber || fiber.uid !== null) return
-    return dispose()
-  }, { global: true })
+  // The fiber signal aborts when the fiber enters unloading, before effect
+  // cleanup runs; closing the transport here releases requests still awaiting a reply.
+  ctx.fiber.signal.addEventListener('abort', () => {
+    void dispose().catch(ctx.logger.error.bind(ctx.logger))
+  }, { once: true })
   ctx.effect(() => dispose, 'mcp-client.connection')
   registerServerContext(ctx, config.serverName, connection)
 

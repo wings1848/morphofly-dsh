@@ -83,20 +83,20 @@ export class ShortcutRegistry {
    */
   register(command: ShortcutCommand): () => void {
     const normalized: ShortcutCommand = { ...command, aliases: command.aliases ?? [], modals: command.modals ?? [] }
-    if (this.commands.has(normalized.id) || this.fixedCommands.has(normalized.id)) throw new Error(`Duplicate shortcut command: ${normalized.id}`)
+    if (this.commands.has(normalized.id) || this.fixedCommands.has(normalized.id)) throw /* plain-error: pre-existing fork error contract */ new Error(`Duplicate shortcut command: ${normalized.id}`)
     for (const runtime of ['desktop', 'web'] as const) {
       for (const platform of ['macos', 'windows', 'linux'] as const) {
         const candidate = resolveShortcutDefault(normalized, runtime, platform)
         if (candidate === undefined) continue
         const binding = normalizeBinding(candidate, platform)
         if (runtime === 'web' && !isWebBindingAllowed(binding, platform)) {
-          throw new Error(`Unsupported Web shortcut: ${normalized.id}`)
+          throw /* plain-error: pre-existing fork error contract */ new Error(`Unsupported Web shortcut: ${normalized.id}`)
         }
-        if (bindingIssue(binding, runtime, platform) !== null) throw new Error(`Reserved shortcut default: ${normalized.id}`)
+        if (bindingIssue(binding, runtime, platform) !== null) throw /* plain-error: pre-existing fork error contract */ new Error(`Reserved shortcut default: ${normalized.id}`)
         for (const existing of this.commands.values()) {
           const other = resolveShortcutDefault(existing, runtime, platform)
           if (other !== undefined && overlappingBindings(binding, normalizeBinding(other, platform))) {
-            throw new Error(`Conflicting shortcut defaults: ${normalized.id} and ${existing.id} (${runtime}:${platform})`)
+            throw /* plain-error: pre-existing fork error contract */ new Error(`Conflicting shortcut defaults: ${normalized.id} and ${existing.id} (${runtime}:${platform})`)
           }
         }
       }

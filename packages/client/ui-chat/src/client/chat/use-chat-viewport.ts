@@ -150,11 +150,15 @@ export class ChatViewport {
     }
   }
 
+  /** The attached scroll container: the enclosing Conversation scrollport, or Chat's own list without one. */
+  get scroller(): HTMLElement | null { return this.elements?.scroller ?? null }
+
   /** Disconnect DOM resources and clear observations for the detached view. */
   detach(): void {
     this.historyPrepend = null
     this.stopPreserving()
     this.motion.clear()
+    this.elements?.composer?.removeAttribute('data-input-fold')
     if (this.elements !== null) this.elements.scroller.style.overflowAnchor = ''
     this.dropClosing()
     const scroller = this.elements?.scroller
@@ -346,6 +350,7 @@ export class ChatViewport {
         if (!tail) reference = this.readingReference()
         const referenceBefore = reference === null ? 0 : screenTop(reference)
         elements.column.dataset.inputFold = ''
+        elements.composer?.setAttribute('data-input-fold', '')
         if (reference !== null) {
           referenceTop = screenTop(reference)
           above -= referenceTop - referenceBefore
@@ -420,6 +425,7 @@ export class ChatViewport {
         // Commit the final sibling margins while their fold transition override still applies.
         void elements.column.offsetHeight
         delete elements.column.dataset.inputFold
+        elements.composer?.removeAttribute('data-input-fold')
         if (!tail || cancelled) {
           if (!tail && reference?.isConnected === true && reference.closest('[hidden]') === null) {
             // Committing the hidden rows settles their neighbours' spacing; keep the reference still.
@@ -438,11 +444,12 @@ export class ChatViewport {
           else this.observation = { top: elements.scroller.scrollTop, landing: null }
           return
         }
-        // The estimate can differ from the committed layout, for example settled sibling spacing.
-        // Land on the actual content: never above the target, and at the real floor when content reaches past it.
+        // The estimate can differ from the committed layout, for example settled sibling spacing,
+        // content grown outside the batch, or the composer's height transition. A tail landing uses
+        // the actual content floor over its stale estimate, but still never above its base position.
         const content = elements.scroller.scrollHeight - this.spacerHeight()
         const clientHeight = elements.scroller.clientHeight
-        const top = Math.max(target, content - clientHeight, 0)
+        const top = Math.max(base, content - clientHeight, 0)
         this.setSpacer(top === 0 ? 0 : Math.max(0, top + clientHeight - content))
         elements.scroller.scrollTop = top
         const metrics = scrollMetrics(elements.scroller)
@@ -484,14 +491,8 @@ export class ChatViewport {
   }
 
   /**
-   * Measure, before the first row of a commit closes at once, the rows a following reader's shrink keeps
-   * still: the first row visible in the last painted layout, the rows after it that were on screen, and the
-   * rows above it within one scrollport.
-   * Rows above the closing rows keep their painted screen positions, which the commit did not move; the same
-   * commit can add rows between them and the closing rows, as a Turn's duration control does, so rows from
-   * the closing rows on are placed against the current end. Reads happen only when rows close, never on the
-   * following path's size observations. A measurement the same frame's size observation does not use is
-   * discarded after that frame.
+   * Measure only when rows close. Preserve positions above the collapse and anchor later rows to the
+   * current end to account for same-commit inserts. Discard unused measurements after this frame.
    * @param element - the first row of this commit to close.
    */
   private measureClosing(element: HTMLElement): void {
@@ -693,7 +694,7 @@ export class ChatViewport {
       const left = Math.max(viewport.left, content.left)
       const right = Math.min(viewport.right, content.right)
       for (const element of document.elementsFromPoint(left + Math.max(0, right - left) / 2, viewport.top + 1)) {
-        const row = element instanceof HTMLElement ? element.closest<HTMLElement>('[data-chat-anchor-key]') : null
+        const row = element.closest<HTMLElement>('[data-chat-anchor-key]')
         if (row !== null && row.dataset.chatFlowKind !== 'turn-process' && list.contains(row)) {
           // An open group's header stays put while older members enter above its body content.
           anchor = row.dataset.chatGroupKey === undefined ? row
@@ -989,7 +990,7 @@ export class ChatViewport {
 
   private pruneHistoryScrolling(): void {
     for (const target of this.historyScrolling) {
-      if (!(target instanceof HTMLElement) || this.elements?.scroller.contains(target) !== true) {
+      if (this.elements?.scroller.contains(target as Node) !== true) {
         this.historyScrolling.delete(target)
       }
     }
@@ -1054,9 +1055,10 @@ export class ChatViewport {
   }
 
   private readonly onHistoryScroll = (event: Event): void => {
-    if (event.target === this.elements?.scroller || event.target instanceof HTMLElement
-      && event.target.hasAttribute('data-step-process-body')) {
-      this.historyScrolling.add(event.target)
+    // A scroll event captured on the scroller targets the scroller or a scrolled descendant element.
+    const target = event.target as Element
+    if (target === this.elements?.scroller || target.hasAttribute('data-step-process-body')) {
+      this.historyScrolling.add(target)
     }
   }
 
@@ -1071,7 +1073,7 @@ export class ChatViewport {
   private readonly onHistoryRelease = (event: Event): void => {
     if (event.type === 'pointerup' || event.type === 'pointercancel') this.historyPointer = false
     if (event.type === 'touchend' || event.type === 'touchcancel') {
-      this.historyTouch = typeof TouchEvent !== 'undefined' && event instanceof TouchEvent && event.touches.length > 0
+      this.historyTouch = 'touches' in event && (event as TouchEvent).touches.length > 0
     }
     this.events?.history?.()
   }
@@ -1094,13 +1096,13 @@ export class ChatViewport {
     if (event.target === this.elements?.scroller) {
       this.events?.scrollEnd(true)
       this.reclaimBelow()
-    } else if (event.target instanceof HTMLElement && event.target.hasAttribute('data-step-process-body')) this.events?.scrollEnd(false)
+    } else if ((event.target as Element).hasAttribute('data-step-process-body')) this.events?.scrollEnd(false)
   }
 
   private readonly onIntent = (event: Event): void => {
     if (event.type === 'keydown' || event.type === 'pointerdown') {
-      if (event.target instanceof Element && event.target.closest('[data-composer-seat]') !== null) return
-      if (event.type === 'keydown' && (!(event instanceof KeyboardEvent) || !SCROLL_KEYS.has(event.key))) return
+      if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') != null) return
+      if (event.type === 'keydown' && !SCROLL_KEYS.has((event as KeyboardEvent).key)) return
     }
     this.events?.intent?.()
     if (this.paging === null) return
@@ -1115,8 +1117,8 @@ export class ChatViewport {
  */
 export function useChatViewport(): {
   viewport: ChatViewport
-  listRef: RefObject<HTMLDivElement>
-  columnRef: RefObject<HTMLDivElement>
+  listRef: RefObject<HTMLDivElement | null>
+  columnRef: RefObject<HTMLDivElement | null>
 } {
   const listRef = useRef<HTMLDivElement | null>(null)
   const columnRef = useRef<HTMLDivElement | null>(null)

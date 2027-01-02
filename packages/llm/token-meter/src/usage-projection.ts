@@ -109,7 +109,7 @@ export type ContextPressureState = z.infer<typeof contextPressureStateSchema>
  */
 export const tokenUsageProjectionDefinition = {
   key: 'tokenUsage',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: tokenUsageStateSchema,
   init: () => ({ totals: zeroBuckets(), last: null }),
   apply: (state, event) => {
@@ -132,11 +132,14 @@ export const tokenUsageProjectionDefinition = {
       && state.last.step === step
       ? state.last.buckets
       : undefined
-    if (previous !== undefined && bucketsEqual(previous, buckets)) return state
+    const last = event.type === 'assistant/attempt'
+      ? null
+      : { turn, step, buckets }
+    if (previous !== undefined && bucketsEqual(previous, buckets)) return last === null ? { ...state, last } : state
 
     return {
       totals: addReplacing(state.totals, previous, buckets),
-      last: { turn, step, buckets },
+      last,
     }
   },
   wire: { viewSchema: projectionSchema, view: state => state.totals },

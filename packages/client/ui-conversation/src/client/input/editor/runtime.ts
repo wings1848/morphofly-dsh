@@ -1,10 +1,10 @@
 /** The Composer model's private Lexical editor, projections, and node operations. */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { LexicalEditor, NodeKey } from 'lexical'
-import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   $addUpdateTag, $createParagraphNode, $createTextNode, $getAdjacentNode, $isTextNode,
-  $getRoot, $getSelection, $getNodeByKey, $isRangeSelection,
+  $getRoot, $getSelection, $getNodeByKey, $isRangeSelection, $setSelection,
   BLUR_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_BEFORE_CRITICAL, COMMAND_PRIORITY_CRITICAL, createEditor,
   HISTORY_MERGE_TAG, PASTE_TAG,
   RootNode, SELECTION_CHANGE_COMMAND, SKIP_DOM_SELECTION_TAG, KEY_BACKSPACE_COMMAND, KEY_DELETE_COMMAND, HISTORY_PUSH_TAG,
@@ -21,6 +21,7 @@ import { registerReferenceActivation } from './reference-activation.ts'
 import { ReferenceChipNode, $createReferenceChipNode } from './chip-node.tsx'
 import { CommandChipNode, $createCommandChipNode, registerCommandChipSeat } from './command-chip-node.tsx'
 import { registerCommandChipSelection } from './command-chip-selection.ts'
+import { registerImeSelection } from './ime-selection.ts'
 import { registerTextRefDecoration, rescanTextRefs, TextRefNode } from './text-ref.ts'
 import type { EditorProjection } from './projection.ts'
 import { $composerLayout, $projectComposer, detectOffsetOfClipboardOffset } from './projection.ts'
@@ -107,6 +108,7 @@ export class DraftEditorRuntime {
     }
     const unregister = mergeRegister(
       registerPlainText(this.editor),
+      registerImeSelection(this.editor),
       this.editor.registerNodeTransform(QuoteNode, (node) => { node.setLabels(this.deps.quoteLabels()) }),
       this.editor.registerCommand(REMOVE_QUOTE_COMMAND, key => this.removeQuote(key), COMMAND_PRIORITY_CRITICAL),
       this.editor.registerCommand(KEY_BACKSPACE_COMMAND, event => this.deleteAdjacentQuote(event, true), COMMAND_PRIORITY_BEFORE_CRITICAL),
@@ -160,6 +162,24 @@ export class DraftEditorRuntime {
       return
     }
     this.editor.update(fn, { discrete: true, ...(tag === undefined ? {} : { tag }) })
+  }
+
+  /**
+   * Focus the editor and restore its stored selection. Edits made while the
+   * editor is unfocused skip the DOM selection, and Lexical begins a focus made
+   * inside a drop event or outside any event from that stale DOM selection, so
+   * an editor that was unfocused has its stored selection applied again.
+   * Called from inside an update of this editor, it focuses without restoring.
+   */
+  focus(): void {
+    const root = this.editor.getRootElement()
+    // Reading through the editor commits a pending update first, so this is its newest selection.
+    const stored = !this.editor._updating && root?.contains(root.ownerDocument.activeElement) === false
+      ? this.editor.read($getSelection)
+      : null
+    root?.focus({ preventScroll: true })
+    this.editor.focus()
+    if (stored !== null) this.editor.update(() => { $setSelection(stored.clone()) })
   }
 
   /**

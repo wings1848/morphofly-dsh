@@ -60,7 +60,6 @@ function sdkErrorCode(error: unknown): string | undefined {
  * - `MCP_TIMEOUT`: a startup, operation, or cleanup budget elapsed.
  * - `MCP_CREDENTIALS_UNAVAILABLE`: credential templates are configured but no credentials provider is mounted.
  * - `MCP_CREDENTIAL_NOT_FOUND`: a referenced credential has no configured value.
- * - `MCP_INSTRUCTIONS_TOO_LARGE`: server instructions exceed `maxInstructionBytes`.
  * - `MCP_TOOL_REGISTRATION_FAILED`: a foreign registration occupies the server's tool namespace.
  * - `MCP_AUTHORIZATION_REQUIRED`: the server needs an OAuth authorization that no saved grant satisfies; `reason` names why.
  * - `MCP_OAUTH_FAILED`: an OAuth step failed locally, such as an unavailable issuer or a rejected callback.
@@ -70,7 +69,6 @@ export const MCP_LOCAL_ERROR_CODES = [
   'MCP_TIMEOUT',
   'MCP_CREDENTIALS_UNAVAILABLE',
   'MCP_CREDENTIAL_NOT_FOUND',
-  'MCP_INSTRUCTIONS_TOO_LARGE',
   'MCP_TOOL_REGISTRATION_FAILED',
   'MCP_AUTHORIZATION_REQUIRED',
   'MCP_OAUTH_FAILED',
@@ -101,7 +99,8 @@ export class McpLocalError extends HarnessError {
  *   schema, or that output schema cannot be compiled.
  * - `MCP_CONNECTION_CLOSED`: the connection closed while the request was in flight; its outcome is unknown.
  * - `MCP_TIMEOUT`: the request exceeded its deadline; its outcome is unknown.
- * - `MCP_SERVER_UNAVAILABLE`: the server was not connected, so the request was not sent.
+ * - `MCP_SERVER_UNAVAILABLE`: the server was not connected, or refused the request because it no longer knows the
+ *   session; the tool did not run.
  * - `MCP_REQUEST_FAILED`: any other protocol or SDK failure; `message` carries the JSON-RPC or SDK code.
  */
 export const MCP_TOOL_ERROR_CODES = [
@@ -208,6 +207,35 @@ export function oauthFailure(error: unknown): McpAuthorizationRequired | undefin
  * kept literal so classification needs no SDK import at boot.
  */
 const reauthorizationCodes = new Set<string>(['invalid_grant', 'invalid_client', 'unauthorized_client'])
+
+/** Wording servers put in an HTTP 400 body when they no longer know the session. */
+const SESSION_REJECTION = /session|not initialized/i
+
+/**
+ * Whether the server rejected a POST because it no longer knows the Streamable HTTP session. HTTP 404 is the
+ * specified answer; HTTP 400 counts only when its body names the session, because servers also answer malformed
+ * requests with 400.
+ * @param error - SDK error from a connection that holds a session id.
+ * @returns true when later requests can succeed only after a new `initialize`.
+ */
+export function sessionRejected(error: unknown): boolean {
+  if (!hasSdkBrand(error, SDK_BRAND.http) || sdkErrorCode(error) !== 'CLIENT_HTTP_NOT_IMPLEMENTED') return false
+  const status: unknown = Reflect.get(error as object, 'status')
+  if (status === 404) return true
+  const data: unknown = Reflect.get(error as object, 'data')
+  const body: unknown = typeof data === 'object' && data !== null ? Reflect.get(data, 'text') : undefined
+  return status === 400 && typeof body === 'string' && SESSION_REJECTION.test(body)
+}
+
+/**
+ * Whether the server refused the event-stream GET. The refusal does not say whether the session is alive: servers
+ * without an event stream answer the GET of a live session with 404 or 400.
+ * @param error - SDK error from a connection that holds a session id.
+ * @returns true for a refused event-stream GET.
+ */
+export function eventStreamRefused(error: unknown): boolean {
+  return hasSdkBrand(error, SDK_BRAND.http) && sdkErrorCode(error) === 'CLIENT_HTTP_FAILED_TO_OPEN_STREAM'
+}
 
 /** Placeholder written in place of a known secret value. */
 const REDACTED = '[redacted]'

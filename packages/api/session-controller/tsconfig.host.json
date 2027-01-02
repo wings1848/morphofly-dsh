@@ -15,8 +15,8 @@
     "src/assistant-stream.ts",
     "src/catalog.ts",
     "src/commands.ts",
+    "src/fork-cut.ts",
     "src/control.ts",
-    "src/file-references.ts",
     "src/history.ts",
     "src/history/controller.ts",
     "src/history/listener.ts",
@@ -56,7 +56,10 @@
       "path": "../../core/session"
     },
     {
-      "path": "../../context/file-reference"
+      "path": "../../core/session-data"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../attachment/attachment"
@@ -83,9 +86,6 @@
       "path": "../../util/deque"
     },
     {
-      "path": "../../util/native-command"
-    },
-    {
       "path": "../../preset/agent-preset-registry"
     },
     {
@@ -95,13 +95,13 @@
       "path": "../../session/session-projection"
     },
     {
-      "path": "../../session/session-projection-cache"
-    },
-    {
       "path": "../../session/session-title"
     },
     {
       "path": "../../session-query/session-query"
+    },
+    {
+      "path": "../../session-search/session-search"
     },
     {
       "path": "../../skill/skill"
@@ -135,6 +135,12 @@
     },
     {
       "path": "../../terminal/terminal"
+    },
+    {
+      "path": "../workspace-files/tsconfig.host.json"
+    },
+    {
+      "path": "../../util/workspace-path"
     }
   ]
 }

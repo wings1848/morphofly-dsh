@@ -91,8 +91,7 @@ const sessionStatsStateSchema = sessionStatsSchema.extend({
 })
 
 /**
- * Provider-reported completion tokens, guarded the way the window fold guards
- * node usage.
+ * Read the provider-reported completion token count.
  * @param usage - the assistant/message event's optional usage record.
  * @returns the output-token count, or null when unreported or invalid.
  */

@@ -22,7 +22,7 @@ import {
   type PeerScope,
 } from '../src/index.ts'
 import { DEFAULT_MAX_REQUEST_BODY_BYTES } from '../src/http-bridge.ts'
-import { provideBrowserCredentials } from './browser-credentials.ts'
+import { provideBrowserCredentials } from './browser-credentials.host.ts'
 import * as Token from '@deepseek-ai/dsh-host-authentication-token'
 import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 
@@ -121,12 +121,11 @@ function fakeResponse(): {
 }
 
 async function mountConnection(ctx: Context, config?: ConnectionConfig & { cookieMaxAgeDays?: number }) {
-  const connection = ctx.plugin({ inject: [...inject], apply }, config)
-  await connection.await()
-  const token = ctx.plugin(Token, { cookieMaxAgeDays: config?.cookieMaxAgeDays ?? 30 })
-  await token.await()
+  const connection = ctx.use({ inject: [...inject], apply }, config)
+  await connection
+  const token = ctx.use(Token, { cookieMaxAgeDays: config?.cookieMaxAgeDays ?? 30 })
+  await token
   return {
-    await: async () => {},
     dispose: async () => { await token.dispose(); await connection.dispose() },
   }
 }
@@ -149,7 +148,6 @@ async function mounted(
   else ctx.provide('credentials', credentials)
   ctx.provide('webServer', fakeHttpServer(ctx, routes, upgrades, '127.0.0.1', protocol) as WebServer)
   const fiber = await mountConnection(ctx, config)
-  await fiber.await()
   return {
     ctx,
     routes,
@@ -226,7 +224,7 @@ describe('connection node half', () => {
   it('runs request admission after authentication and removes it with its owning fiber', async () => {
     const { ctx, routes, dispose } = await mounted()
     let admitted = 0
-    const guard = ctx.plugin({ apply(owner: Context) {
+    const guard = ctx.use({ apply(owner: Context) {
       owner.on('connection/request', async (_request, response) => {
         admitted++
         response.writeHead(503)
@@ -234,7 +232,7 @@ describe('connection node half', () => {
       })
     } })
     try {
-      await guard.await()
+      await guard
       const unauthorized = fakeResponse()
       await routes[0]!.handler(fakeRequest({ host: 'localhost' }), unauthorized.response)
       expect(unauthorized.state.status).toBe(401)
@@ -286,11 +284,10 @@ describe('connection node half', () => {
     provideBrowserCredentials(ctx)
     const fiber = await mountConnection(ctx)
     try {
-      await fiber.await()
       const connection = ctx.get('connection') as HostConnectionHandle
       const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, 30)
       const exchange = fakeResponse()
-      auth.authorizeIndex(fakeRequest({ host: 'localhost' }, auth.authenticatedUrl('http://localhost/')), exchange.response)
+      await auth.authorizeIndex(fakeRequest({ host: 'localhost' }, auth.authenticatedUrl('http://localhost/')), exchange.response)
       const cookie = exchange.state.headers?.['set-cookie']?.split(';', 1)[0]
       if (cookie === undefined) throw new Error('default cookie missing')
       const admitted = connection.admit(fakeRequest({ host: 'localhost', cookie }))
@@ -309,13 +306,12 @@ describe('connection node half', () => {
     provideBrowserCredentials(ctx)
     const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
     try {
-      await fiber.await()
       const connection = ctx.get('connection') as HostConnectionHandle
-      const web = ctx.plugin((webCtx) => {
+      const web = ctx.use((webCtx) => {
         webCtx.provide('webServer', fakeHttpServer(ctx, routes, upgrades, '10.1.2.3') as WebServer)
       })
       try {
-        await web.await()
+        await web
         await expect.poll(() => routes.find(route => route.path === API_PATH)).toBeDefined()
         const bound = await browserCookie(ctx, '10.1.2.3:3080')
         expect(connection.admit(fakeRequest({ host: '10.1.2.3:3080', cookie: bound }))).toHaveProperty('peer')
@@ -364,7 +360,7 @@ describe('connection node half', () => {
   it('declares browser recovery timing as a synced field and injects nothing into served pages', async () => {
     expect(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }).recovery?.get()).toEqual({
       backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000,
-      generationReadyWarnMs: 3_000, generationReadyTimeoutMs: 25_000,
+      generationReadyWarnMs: 3_000, generationReadyTimeoutMs: 25_000, followBrowserNetwork: true,
     })
     const { ctx, dispose } = await mounted(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }))
     try {
@@ -453,7 +449,7 @@ describe('connection node half', () => {
   it('requires the same browser session for every method on every trusted authority', async () => {
     const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
     const methods = [
-      'session/openWorkspacePath',
+      'desktopFiles/open',
       'llm/discoverModels', 'skills/list', 'agentPresets/list',
     ]
     for (const method of methods) {
@@ -526,7 +522,6 @@ describe('connection node half', () => {
     provideBrowserCredentials(ctx)
     ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
     const fiber = await mountConnection(ctx)
-    await fiber.await()
     expect(routes).toHaveLength(2)
     expect(routes[0]).toMatchObject({ kind: 'prefix', path: API_PATH })
 
@@ -575,7 +570,6 @@ describe('connection node half', () => {
     provideBrowserCredentials(ctx)
     ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
     const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
-    await fiber.await()
     const connection = ctx.get('connection') as HostConnectionHandle
     const calls: unknown[] = []
     const remove = connection.rpc.intercept(
@@ -704,7 +698,6 @@ describe('connection node half', () => {
     provideBrowserCredentials(ctx)
     ctx.provide('webServer', fakeHttpServer(ctx, routes, []) as WebServer)
     const fiber = await mountConnection(ctx, { trustedHosts: ['harness.example'] })
-    await fiber.await()
     const connection = ctx.get('connection') as HostConnectionHandle
     const remove = connection.rpc.handle('/rpc', async (endpoint) => {
       if (endpoint === 'fail') throw new Error('handler broke')
@@ -813,13 +806,15 @@ describe('operator-scoped connect', () => {
     } finally { await host.dispose() }
   })
 
-  it('keeps all browser cookies on the shared operator and creates independent API operators', async () => {
+  it('reuses the Peer for one browser login and gives each new browser login and API connection its own Peer', async () => {
     const host = await mounted()
     try {
       const cookie = await browserCookie(host.ctx, 'localhost')
       const browserPeer = admitted(host.connection, cookie)
       expect(browserPeer).not.toBe(host.connection.browserPeer)
-      expect(admitted(host.connection, await browserCookie(host.ctx, 'localhost'))).toBe(browserPeer)
+      const otherCookie = await browserCookie(host.ctx, 'localhost')
+      expect(admitted(host.connection, otherCookie)).not.toBe(browserPeer)
+      expect(admitted(host.connection, cookie)).toBe(browserPeer)
       const api = await connect(host, '', { cookie })
       expect(admitted(host.connection, api.cookie)).not.toBe(browserPeer)
       const second = await connect(host, '', { cookie: api.cookie })
@@ -1042,10 +1037,10 @@ describe('connection node half over a real HTTP server', () => {
     try {
       const methods = [
         'settings/openSettingsDocument',
-        'session/openWorkspacePath',
+        'desktopFiles/open',
         'llm/discoverModels', 'skills/list',
         'agentPresets/list',
-        'llm/listProviders', 'session/modelCatalog',
+        'llm/listProviders', 'models/catalog',
       ]
       for (const method of methods) {
         expect([method, await call(port, method, 'localhost')]).toEqual([method, 401])

@@ -72,7 +72,8 @@ async function harness(): Promise<Harness> {
 
 /** Store one Session through persistence so a later resume seeds it from disk. */
 async function storeSession(ctx: Context, id: SessionId, cwd: string, events: readonly SessionEvent[]): Promise<void> {
-  const prepared = ctx.sessions.prepare(id, { meta: { cwd } })
+  const data = await ctx.sessionData.create(id, { cwd })
+  const prepared = ctx.sessions.prepare(data, { mode: 'create' })
   const handle = await ctx.sessionPersistence.create(prepared.header)
   await handle.append(events)
   await handle.close()

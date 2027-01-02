@@ -6,6 +6,7 @@
  * child instance.
  * Isolated file so vi.mock of the MCP SDK doesn't pollute other test suites.
  */
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context, FiberState, type Fiber } from '@deepseek-ai/cordis'
@@ -13,6 +14,7 @@ import type { Transport } from '@modelcontextprotocol/client'
 import type Settings from '@deepseek-ai/dsh-settings'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { CredentialProvider, credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {
   CredentialInfo, CredentialKey, CredentialRecord, CredentialRecordEntry, CredentialRecordInfo,
@@ -80,6 +82,7 @@ import { apply as applyMcpClient, Config as ClientConfig } from '@deepseek-ai/ds
 import { connectionStatusIn as connectionStatusOf } from '@deepseek-ai/dsh-mcp-client/src/status.ts'
 import McpServerManager from '@deepseek-ai/dsh-mcp-manager/src/index.ts'
 import type { Config, McpManagedServerStatus } from '@deepseek-ai/dsh-mcp-manager/src/index.ts'
+import * as McpServerRow from '@deepseek-ai/dsh-mcp-manager/src/server-row.ts'
 import { managerProfile } from './profile-fixture.ts'
 
 /** Minimal real credential provider: reference half backed by a map. */
@@ -151,12 +154,14 @@ async function mountWorld(options?: {
   managerFiber: Fiber
 }> {
   const ctx = new Context()
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  ctx.tools.setRoot(new NativeToolRegistry())
   let credentials: MemoryCredentials | undefined
   if (options?.withCredentials === true) {
-    await ctx.plugin(MemoryCredentials)
+    await ctx.use(MemoryCredentials)
     credentials = ctx.get('credentials') as MemoryCredentials
   }
   const events: Array<{ name: string; status: McpManagedServerStatus }> = []
@@ -164,8 +169,8 @@ async function mountWorld(options?: {
   let managerFiber: Fiber
   if (options?.withSettings === false) {
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    managerFiber = ctx.plugin(McpServerManager, options.managerConfig ?? {})
-    await managerFiber.await()
+    managerFiber = ctx.use(McpServerManager, options.managerConfig ?? {})
+    await managerFiber
   } else {
     const { entry } = await managerProfile(ctx, { base: options?.managerConfig, user: options?.settingsDoc?.mcp })
     managerFiber = entry.fiber!
@@ -317,7 +322,7 @@ describe('mcp-manager', () => {
       expect(transportConfigs.at(-1)).toMatchObject({ requestInit: { headers: { Authorization: 'Bearer first-token' } } })
     })
     await waitForState(manager, 'remote', 'connected')
-    const fiber = [...ctx.registry.get(applyMcpClient)!.fibers][0]!
+    const fiber = [...ctx[Context.components].get(applyMcpClient)!.fibers][0]!
     expect(fiber.config).toMatchObject({ headers: { Authorization: 'Bearer ${credential:MCP_SPEC_TOKEN}' } })
     const clientsBefore = instances.length
 
@@ -326,7 +331,7 @@ describe('mcp-manager', () => {
       expect(transportConfigs.at(-1)).toMatchObject({ requestInit: { headers: { Authorization: 'Bearer second-token' } } })
     })
     expect(instances.length).toBe(clientsBefore + 1)
-    expect([...ctx.registry.get(applyMcpClient)!.fibers][0]).toBe(fiber)
+    expect([...ctx[Context.components].get(applyMcpClient)!.fibers][0]).toBe(fiber)
     // An unrelated credential rotation rebuilds nothing, and the disabled
     // sibling referencing the same credential never mounted.
     await credentials!.set(credentialRef('MCP_SPEC_UNRELATED'), 'noise')
@@ -452,7 +457,7 @@ describe('mcp-manager', () => {
       await waitForState(manager, 'srv', 'waiting-credentials')
       await credentials!.set(credentialRef('MCP_SPEC_DISPOSE'), 'first')
       await waitForState(manager, 'srv', 'connected')
-      const fiber = [...ctx.registry.get(applyMcpClient)!.fibers][0]!
+      const fiber = [...ctx[Context.components].get(applyMcpClient)!.fibers][0]!
       const errors: string[] = []
       ctx.logger.error = ((message: unknown) => { errors.push(String(message)) }) as typeof ctx.logger.error
       vi.spyOn(credentials!, 'resolve').mockImplementationOnce(async () => {
@@ -592,7 +597,7 @@ describe('mcp-manager', () => {
     })
     await waitForState(manager, 'srv', 'connected')
     const live = instances[0]!
-    const fiber = [...ctx.registry.get(applyMcpClient)!.fibers][0]!
+    const fiber = [...ctx[Context.components].get(applyMcpClient)!.fibers][0]!
     mockClose.mockImplementationOnce(async function (this: InstanceType<typeof MockClient>) {
       await this.transport?.close()
       throw new Error('probe cleanup failure')
@@ -766,8 +771,11 @@ describe('mcp-manager', () => {
     let disposing: Promise<void> | undefined
     ctx.on('internal/status', (fiber) => {
       if (fiber.runtime?.callback !== applyMcpClient || fiber.state !== FiberState.FAILED) return
-      disposing = managerFiber.dispose()
-      failed.resolve()
+      // Dispose the manager only after the child's startup has settled as failed.
+      void fiber.settle().then(() => {
+        disposing = managerFiber.dispose()
+        failed.resolve()
+      })
     }, { global: true })
     await settings!.update('mcp', { servers: { missing: stdioEntry({ env: { TOKEN: '${credential:MCP_SPEC_ABSENT_PROVIDER}' } }) } })
     await failed.promise
@@ -939,7 +947,7 @@ describe('mcp-manager', () => {
     await expect(manager.restart('one')).rejects.toThrow(/disposed/)
   })
 
-  it('aborts a mount whose entry was removed while its templates resolved', async () => {
+  it('settles a mount whose entry was removed while its templates resolved', async () => {
     const { ctx, manager, settings, credentials, events } = await mountWorld({
       withCredentials: true,
       settingsDoc: {},
@@ -958,8 +966,9 @@ describe('mcp-manager', () => {
     await settings!.replace('mcp', {})
     gate.resolve()
     await vi.waitFor(() => { expect(manager.list()).toEqual([]) })
-    expect(mockConnect).not.toHaveBeenCalled()
-    expect(ctx.tools.get('mcp__fleeting__remote')).toBeUndefined()
+    // The mount is not aborted while its templates resolve; it completes, then unloads with its entry gone.
+    await vi.waitFor(() => { expect(mockConnect).toHaveBeenCalled() })
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__fleeting__remote')).toBeUndefined() })
   })
 
   it('skips stale activation callbacks and late connection events for a removed server', async () => {
@@ -1057,17 +1066,41 @@ describe('mcp-manager', () => {
 
   it('mounts a registered server for its plugin lifetime and awaits its unmount on disposal', async () => {
     const { ctx, manager } = await mountWorld({ managerConfig: { servers: { base: stdioEntry() } }, withSettings: false })
-    const registrar = ctx.plugin({
+    const registrar = ctx.use({
       name: 'registrar',
       inject: ['mcpManager'],
       apply(child: Context) { child.mcpManager.register('app', { transport: 'stdio', command: 'echo' }) },
     })
-    await registrar.await()
+    await registrar
     await waitForState(manager, 'app', 'connected')
     expect(manager.list().map(view => [view.name, view.configured])).toEqual([['base', true], ['app', true]])
     expect(ctx.tools.get('mcp__app__remote')).toBeDefined()
     await registrar.dispose()
     expect(ctx.tools.get('mcp__app__remote')).toBeUndefined()
+    expect(manager.list().map(view => view.name)).toEqual(['base'])
+  })
+
+  it('registers a server row for its lifetime and removes the server when the row is disposed', async () => {
+    const { ctx, manager } = await mountWorld({ managerConfig: { servers: { base: stdioEntry() } }, withSettings: false })
+    const row = ctx.use(McpServerRow, { serverName: 'docs', transport: 'stdio', command: 'echo' })
+    await row
+    await waitForState(manager, 'docs', 'connected')
+    expect(manager.list().map(view => [view.name, view.configured])).toEqual([['base', true], ['docs', true]])
+    expect(ctx.tools.get('mcp__docs__remote')).toBeDefined()
+    await row.dispose()
+    expect(ctx.tools.get('mcp__docs__remote')).toBeUndefined()
+    expect(manager.list().map(view => view.name)).toEqual(['base'])
+  })
+
+  it('refuses a server row that names a configured server or carries the enabled field', async () => {
+    const { ctx, manager } = await mountWorld({ managerConfig: { servers: { base: stdioEntry() } }, withSettings: false })
+    const taken = ctx.use(McpServerRow, { serverName: 'base', transport: 'stdio', command: 'echo' })
+    await expect(taken).rejects.toThrow('mcp-manager: server "base" is already configured or registered')
+    // A config file can carry the key although the row's Config type has no such field.
+    const copied = ctx.use(McpServerRow, {
+      serverName: 'docs', transport: 'stdio', command: 'echo', enabled: false,
+    } as Parameters<typeof McpServerRow.Config>[0])
+    await expect(copied).rejects.toThrow('$.enabled expected nullable but got false')
     expect(manager.list().map(view => view.name)).toEqual(['base'])
   })
 
@@ -1135,6 +1168,74 @@ describe('mcp-manager', () => {
     const waiting = stream.next()
     await managerFiber.dispose()
     await expect(waiting).resolves.toEqual({ done: true, value: undefined })
+  })
+
+  it('settles at once when no server is listed, without waiting for the signal', async () => {
+    const { manager } = await mountWorld({ withSettings: false })
+    await expect(manager.whenSettled(new AbortController().signal)).resolves.toEqual([])
+  })
+
+  it('settles when a server in its first connection attempt connects', async () => {
+    const connecting = Promise.withResolvers<undefined>()
+    mockConnect.mockImplementationOnce(() => connecting.promise)
+    const { ctx, manager } = await mountWorld({ withSettings: false, managerConfig: { servers: { slow: stdioEntry() } } })
+    let pending: string[] | undefined
+    const settled = manager.whenSettled(new AbortController().signal).then((names) => { pending = names })
+    await vi.waitFor(() => { expect(mockConnect).toHaveBeenCalledOnce() })
+    expect(pending).toBeUndefined()
+    connecting.resolve(undefined)
+    await settled
+    expect(pending).toEqual([])
+    expect(ctx.tools.get('mcp__slow__remote')).toBeDefined()
+  })
+
+  it('counts a failed first attempt and a disabled entry as settled', async () => {
+    mockConnect.mockRejectedValue(new Error('connection refused'))
+    const { manager } = await mountWorld({ withSettings: false, managerConfig: { servers: {
+      down: stdioEntry(),
+      off: stdioEntry({ enabled: false }),
+    } } })
+    await expect(manager.whenSettled(new AbortController().signal)).resolves.toEqual([])
+    expect(manager.list().map(({ name, status }) => [name, status.state])).toEqual([['down', 'reconnecting'], ['off', 'disabled']])
+  })
+
+  it('returns the servers still in their first attempt when the signal aborts', async () => {
+    const connecting = Promise.withResolvers<undefined>()
+    onTestFinished(() => { connecting.resolve(undefined) })
+    mockConnect.mockImplementationOnce(() => connecting.promise)
+    const { manager } = await mountWorld({ withSettings: false, managerConfig: { servers: { slow: stdioEntry() } } })
+    await expect(manager.whenSettled(AbortSignal.abort())).resolves.toEqual(['slow'])
+    const caller = new AbortController()
+    const waiting = manager.whenSettled(caller.signal)
+    await vi.waitFor(() => { expect(mockConnect).toHaveBeenCalledOnce() })
+    caller.abort()
+    await expect(waiting).resolves.toEqual(['slow'])
+    connecting.resolve(undefined)
+  })
+})
+
+describe('server row schema', () => {
+  it.each([
+    [{ startupTimeoutMs: 0 }],
+    [{ startupTimeoutMs: -5 }],
+    [{ enabled: false }],
+    [{ enabled: true }],
+  ])('refuses %j when the row loads instead of at mount', (patch) => {
+    expect(() => {
+      McpServerRow.Config({ serverName: 'a', transport: 'stdio', command: 'echo', ...patch })
+    }).toThrow()
+  })
+
+  it('requires a server name', () => {
+    expect(() => {
+      McpServerRow.Config({ transport: 'stdio', command: 'echo' } as Parameters<typeof McpServerRow.Config>[0])
+    }).toThrow()
+  })
+
+  it('resolves the registration defaults beside the server name, without the dictionary entry\'s enabled field', () => {
+    expect(McpServerRow.Config({ serverName: 'a', transport: 'stdio', command: 'echo', startupTimeoutMs: 5_000 })).toEqual({
+      serverName: 'a', transport: 'stdio', command: 'echo', args: [], env: {}, cwd: '', url: '', headers: {}, startupTimeoutMs: 5_000, toolLoading: 'eager',
+    })
   })
 })
 

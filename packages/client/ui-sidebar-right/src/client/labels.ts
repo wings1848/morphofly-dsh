@@ -6,7 +6,7 @@
  * home for copy: the strings live in `locales.ts`.
  */
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type { DockLabels } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { DockLabels } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 
 /**
@@ -30,6 +30,7 @@ export function dockLabels(t: TranslateNS<'sidebarRight'>, split?: ShortcutCatal
     closeTab: t('dock.closeTab'),
     closeTabShortcut: close?.aria,
     closeTabKeys: close?.keys,
+    unsavedTab: t('dock.unsavedTab'),
     addTab: t('dock.addTab'),
     dockFloat: t('dock.dockFloat'),
     closeFloat: t('dock.closeFloat'),

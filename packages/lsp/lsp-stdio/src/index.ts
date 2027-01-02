@@ -1,13 +1,7 @@
 /**
- * Generic stdio language-server backend for `ctx.lsp`. One plugin instance configures a named table
- * of server commands and registers one isolated provider for each entry. Every provider lazily
- * single-flights one server process per canonical workspace target, serves transient-open queries
- * through it, and replaces a selected transport that fails before or during the next read-only
- * query. Providers read sources through `ctx.fs` and launch servers through
- * `ctx.subprocess`, so both local and remote implementations share one host.
- *
- * Namespace plugin (named exports, no default export). Lifecycle is effect-scoped: disposal
- * unregisters from `ctx.lsp` and tears down every live server.
+ * Shares one lazily started language server per provider and canonical workspace. File reads and process
+ * launches must target the same host. Disposal unregisters providers and stops their servers.
+ * @see [What a query does](../README.md#what-a-query-does)
  * @module @deepseek-ai/dsh-lsp-stdio
  */
 
@@ -144,13 +138,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (entries.length === 0) throw new Error('lsp-stdio: servers must contain at least one server')
 
   const setupAbort = new AbortController()
-  const stopSetupCancellation = ctx.on('internal/plugin', (fiber) => {
-    // An async plugin callback must observe its own disposal before Cordis can
-    // run effect cleanup, because unload otherwise waits for this callback.
-    if (fiber === ctx.fiber && fiber.uid === null) {
-      setupAbort.abort(new Error('lsp-stdio setup disposed'))
-    }
-  })
+  // The fiber signal cancels setup when the fiber unloads; setupAbort stops the
+  // sibling lookups once one fails.
+  const signal = AbortSignal.any([setupAbort.signal, ctx.fiber.signal])
 
   // Resolve every server-local setting before registration so a bad later command or bound cannot
   // publish an earlier provider. Registry-level mapping conflicts are rolled back below.
@@ -162,9 +152,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const executable = await ctx.subprocess.resolveExecutable(
         resolved.command,
         resolved.env,
-        setupAbort.signal,
+        signal,
       )
-      setupAbort.signal.throwIfAborted()
+      signal.throwIfAborted()
       return new LocalLspProvider(
         providerId,
         ctx.fs,
@@ -179,8 +169,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       setupAbort.abort(error)
       await Promise.allSettled(lookups)
       throw error
-    } finally {
-      stopSetupCancellation()
     }
   })()
 

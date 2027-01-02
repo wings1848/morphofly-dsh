@@ -118,6 +118,20 @@ describe('deriveTurnTokenUsage', () => {
     })
   })
 
+  it('counts each finished attempt that the step sends again without a retry record', () => {
+    const events = completeAttempt(
+      attempt(3, usage()),
+      attempt(5, usage()),
+      message(7, usage({ inputTokens: 40, outputTokens: 10, totalTokens: 70, cacheReadTokens: 20 })),
+    )
+    expect(deriveTurnTokenUsage(events)).toEqual({
+      uncachedInputTokens: 240,
+      outputTokens: 50,
+      totalTokens: 410,
+      cacheReadTokens: 120,
+    })
+  })
+
   it('does not invent an attempt for a scheduled retry that never started', () => {
     const result = deriveTurnTokenUsage(completeAttempt(
       attempt(3, usage()),

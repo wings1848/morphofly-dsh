@@ -39,13 +39,15 @@ In Chat, one user message presents files and images in a right-aligned wrapping 
 
 Trajectory attachment rows request 48px square thumbnails that contain the complete image without cropping. Loading and retry icons keep the same box, with localized tooltips and accessible names; the image opens the same lightbox. A slot owner may supply a presentation-only image label for the thumbnail and lightbox without changing the durable reference or the cache lookup.
 
+Collapsed `read_image` and image-search rows and closed program-call rows request `inline` thumbnails: 28×20px crops that follow the Settings font size, the first three distinct images and a `+N` count of the other distinct ones, so an image read or found twice appears once. A container of at most 460px keeps the first thumbnail and counts the others. Pointing at a thumbnail or focusing it with the keyboard shows the image magnified in a hover card, above the thumbnail when it fits there, with its name; activating it opens the lightbox. A thumbnail requests its bytes only after it first enters the viewport, so rows folded with a finished Turn read none, and a failed load leaves a retry control in the same box. An image on the web, such as an image-search result, loads from its own address without a Referer once it nears the viewport; activating it opens the page it was found on in a new tab instead of the lightbox, and without such a page the thumbnail is not a control. One that fails to load leaves the group, which draws nothing once none of its thumbnails remain. The other layouts leave web images out.
+
 Loaded conversation images can be dragged into the composer as image attachments or to another application as original files. Dragging does not open the lightbox. The shared image-transfer owner retains Web drag bytes until the gesture ends; Desktop uses the system file drag. A failed preparation or drag keeps the image visible and reports a localized retry message.
 
 Internal Web image drags do not show the full-page overlay. A foreign or expired image token without actual files is ignored. Browser transfer limitations are documented by [ui-primitives](../ui-primitives/README.md#known-limitations-and-deferred-work).
 
 ### Drop overlay
 
-While an external file drag is over the page, the full-viewport overlay announces the drop: illustration, title, and a limits line when drops are accepted. The overlay only shows state — the owner's document-level listeners decide accept or reject, and the drop handler reports which dropped members are directories through the entry API so the owner can cite or refuse them.
+While an external file drag is over the page, the full-viewport overlay announces the drop: illustration, title, and a limits line when drops are accepted. An open `aria-modal` dialog suppresses the overlay and background composer intake, clears any active file drag, and leaves claimed drops to local handlers; unclaimed drags are rejected and file drops cannot open in the browser. The overlay only shows state — the owner's document-level listeners decide accept or reject, and the drop handler reports which dropped members are directories through the entry API so the owner can cite or refuse them.
 
 -----
 
@@ -64,7 +66,7 @@ The plugin provides the root-scoped `conversation.images.content` Factory. Its o
 | [`src/AttachmentRail.tsx`](src/AttachmentRail.tsx) | Horizontal attachment overflow, wheel translation, edge arrows |
 | [`src/client/MessageImages.tsx`](src/client/MessageImages.tsx) | Per-message gallery + lightbox assembly |
 | [`src/MessageImage.tsx`](src/MessageImage.tsx) | Single image sizing, load/retry, click-to-open; local submission-echo previews render their object URL directly |
-| [`ImageLightbox`](../ui-primitives/src/ImageLightbox.tsx) | Document-level modal preview over the shared mask |
+| [`ImageLightbox`](../ui-primitives/src/client/ImageLightbox.tsx) | Document-level modal preview over the shared mask |
 | [`src/DropOverlay.tsx`](src/DropOverlay.tsx) | Pointer-inert drag invitation portal |
 
 </details>

@@ -9,22 +9,22 @@ import { performance } from 'node:perf_hooks'
 import type { Browser, CDPSession, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import type { AssistantStreamRecord, StreamChunk, TimedStreamChunk } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import {
-  ToolCallId,
+  type ToolCallId,
   createAssistantMessage,
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
-  expandAssistantStream,
 } from '@deepseek-ai/dsh-llm'
 import type { ReplayEntry, ReplayOverrideDoc } from '@deepseek-ai/dsh-llm-replay'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
-  SessionId,
+  type SessionId,
 } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession, type SyntheticHistorySession } from './synthetic-session.ts'
 // Carries the session/title event declaration into the fixture builder.
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
@@ -189,7 +189,7 @@ function text(value: string): { type: 'text'; text: string }[] {
   return [{ type: 'text', text: value }]
 }
 
-function appendTitle(session: Session, title: string, messageSeq: SessionSeq): void {
+function appendTitle(session: SyntheticHistorySession, title: string, messageSeq: SessionSeq): void {
   session.append('session/title', {
     title,
     messageSeqs: [messageSeq],
@@ -197,7 +197,7 @@ function appendTitle(session: Session, title: string, messageSeq: SessionSeq): v
   })
 }
 
-function appendSystemPrompt(session: Session, turn: number, step: number): void {
+function appendSystemPrompt(session: SyntheticHistorySession, turn: number, step: number): void {
   session.append('system/message', {
     turn,
     step,
@@ -205,7 +205,7 @@ function appendSystemPrompt(session: Session, turn: number, step: number): void 
   }, { surfaceOp: 'append' })
 }
 
-function appendRequestHeader(session: Session, turn: number, step: number): void {
+function appendRequestHeader(session: SyntheticHistorySession, turn: number, step: number): void {
   session.append('request/header', {
     header: {
       config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
@@ -215,7 +215,7 @@ function appendRequestHeader(session: Session, turn: number, step: number): void
 }
 
 function appendAssistant(
-  session: Session,
+  session: SyntheticHistorySession,
   turn: number,
   step: number,
   body: string,
@@ -236,13 +236,13 @@ function appendAssistant(
 }
 
 function appendToolStep(
-  session: Session,
+  session: SyntheticHistorySession,
   turn: number,
   step: number,
   toolCount: number,
 ): void {
   const calls = Array.from({ length: toolCount }, (_, index) => {
-    const callId = ToolCallId(`perf-call-${String(turn)}-${String(index)}`)
+    const callId = brandString<ToolCallId>(`perf-call-${String(turn)}-${String(index)}`)
     const args = JSON.stringify({
       turn,
       index,
@@ -312,7 +312,7 @@ function fencedCode(turn: number): string {
   return `\n\n\`\`\`ts\n${lines.join('\n')}\n\`\`\``
 }
 
-function fixtureLog(session: Session): string {
+function fixtureLog(session: SyntheticHistorySession): string {
   const header = {
     type: 'session',
     version: SESSION_FORMAT_VERSION,
@@ -329,8 +329,9 @@ function fixtureLog(session: Session): string {
   ].join('\n')
 }
 
-function smallSidebarFixture(): string {
-  const session = Session.create(SessionId('perf-small-template'))
+async function smallSidebarFixture(): Promise<string> {
+  await using fixture = await openSyntheticSession('perf-small-template')
+  const { session } = fixture
   session.append('turn/start', {
     turn: 1,
   })
@@ -352,8 +353,9 @@ function smallSidebarFixture(): string {
   return fixtureLog(session)
 }
 
-function longHistoryFixture(): string {
-  const session = Session.create(SessionId(LONG_SESSION_ID))
+async function longHistoryFixture(): Promise<string> {
+  await using fixture = await openSyntheticSession(LONG_SESSION_ID)
+  const { session } = fixture
   for (let turn = 1; turn <= LONG_HISTORY_TURNS; turn += 1) {
     session.append('turn/start', {
       turn,
@@ -480,7 +482,7 @@ function soakTurn(index: number): ConversationTurnSpec {
 }
 
 function toolStream(index: number, marker: string): StreamChunk[] {
-  const callId = ToolCallId(`performance-tool-${marker.toLowerCase()}-${String(index)}`)
+  const callId = brandString<ToolCallId>(`performance-tool-${marker.toLowerCase()}-${String(index)}`)
   const args = JSON.stringify({
     command: `printf '${marker}\\n'`,
     description: `Emit performance marker ${String(index)}`,
@@ -858,13 +860,13 @@ async function launchPerformanceWorld(
       sessionEvents.push(event)
     })
     if ((options.sidebarSessions ?? 0) > 0) {
-      const small = smallSidebarFixture()
+      const small = await smallSidebarFixture()
       for (let index = 0; index < (options.sidebarSessions ?? 0); index += 1) {
         await seedSession(scaffold, small, `perf-sidebar-${String(index).padStart(4, '0')}`)
       }
     }
     if (options.seedLongHistory === true) {
-      await seedSession(scaffold, longHistoryFixture(), LONG_SESSION_ID)
+      await seedSession(scaffold, await longHistoryFixture(), LONG_SESSION_ID)
     }
     const setupMs = performance.now() - setupStarted
     page = await newEnglishPage(options.browser)
@@ -990,7 +992,9 @@ async function continueConversation(
     const streamAfter = await chromiumMetrics(cdp)
     const mutations = await stopMutationProbe(world.page)
     const turnEvents = world.sessionEvents.slice(eventStart)
-    const chunks = await settlementChunks(world.scaffold, settledSessionId, turnEvents)
+    const chunks = turnEvents.filter(event => (
+      event.type === 'assistant/message' || event.type === 'assistant/attempt'
+    ))
     const toolCalls = turnEvents.filter(event => event.type === 'tool/call')
     const toolResults = turnEvents.filter(event => event.type === 'tool/result')
     const toolTurn = spec.toolResultMarker !== undefined
@@ -1108,7 +1112,9 @@ async function measurePostSoakUserRender(
   const fullTurnMs = performance.now() - fullTurnStarted
 
   const turnEvents = world.sessionEvents.slice(eventStart)
-  const chunks = await settlementChunks(world.scaffold, settledSessionId, turnEvents)
+  const chunks = turnEvents.filter(event => (
+    event.type === 'assistant/message' || event.type === 'assistant/attempt'
+  ))
   const user = turnEvents.find(
     event => event.type === 'user/message' && event.data.source.kind === 'user',
   )
@@ -1137,25 +1143,6 @@ async function measurePostSoakUserRender(
     browserAfterPaintSample,
     fullTurnMs: rounded(fullTurnMs),
     persistedChunks: chunks.length,
-  }
-}
-
-/** Expand the Assistant streams V5 stores beside the log for one turn's settlements. */
-async function settlementChunks(
-  scaffold: WebScaffold,
-  sessionId: SessionId,
-  settlements: readonly SessionEvent[],
-): Promise<readonly TimedStreamChunk[]> {
-  const handle = await scaffold.ctx.sessionPersistence.open(sessionId, 'read')
-  try {
-    const records: AssistantStreamRecord[] = []
-    for (const event of settlements) {
-      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
-      records.push(...await handle.readAssistantStream?.(event.seq) ?? [])
-    }
-    return expandAssistantStream(records)
-  } finally {
-    await handle.close()
   }
 }
 
@@ -1351,7 +1338,7 @@ describe('manual web performance: complex workspace and history', () => {
         startingTurns: DEFAULT_HISTORY_TURNS,
         turnCount: COMPARISON_TURNS,
         turnSpec: comparisonTurn,
-        expectedSessionId: SessionId(LONG_SESSION_ID),
+        expectedSessionId: brandString<SessionId>(LONG_SESSION_ID),
       })
       expect(conversation.toolTurns).toBe(2)
       console.info(`WEB_PERF_RESULT ${JSON.stringify({
@@ -1397,7 +1384,7 @@ describe('manual web performance: complex workspace and history', () => {
         startingTurns: LONG_HISTORY_TURNS,
         turnCount: COMPARISON_TURNS,
         turnSpec: comparisonTurn,
-        expectedSessionId: SessionId(LONG_SESSION_ID),
+        expectedSessionId: brandString<SessionId>(LONG_SESSION_ID),
       })
       expect(conversation.toolTurns).toBe(2)
       console.info(`WEB_PERF_RESULT ${JSON.stringify({

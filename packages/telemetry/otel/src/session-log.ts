@@ -1,7 +1,7 @@
-/** Session-log records in an independent byte-bounded OTLP queue. */
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+/** Session-log batch records in an independent byte-bounded OTLP queue. */
 import type { Attributes } from '@opentelemetry/api'
-import type { Logger, SeverityNumber } from '@opentelemetry/api-logs'
+import type { Logger } from '@opentelemetry/api-logs'
+import type { SessionLogBatch } from './session-log-batch.ts'
 import type {
   BatchLogRecordProcessorOptions,
   LoggerProvider,
@@ -14,17 +14,6 @@ import { createLogExporter, type LogExporterOptions } from './transport.ts'
 
 /** Collector request ceiling in uncompressed UTF-8 bytes, including the OTLP envelope. */
 export const SESSION_LOG_MAX_REQUEST_BYTES = 4_000_000
-
-/** One canonical event with its separately owned Session identity and redacted payload. */
-export interface SessionLogRecord {
-  sessionId: SessionId
-  /** Complete event envelope; data is the capture policy's exported copy. */
-  event: Omit<SessionEvent, 'data'> & { data: unknown }
-  /** Additional capture metadata; sessionId and content are always assigned by the reporter. */
-  attributes?: Attributes
-  /** Omitted values use INFO. */
-  severityNumber?: SeverityNumber
-}
 
 /**
  * Byte and count batching fields implemented by {@link SessionLogProcessor}.
@@ -200,20 +189,49 @@ export class SessionLogReporter {
   }
 
   /**
-   * Enqueue one complete event without acknowledging network delivery.
-   * @param record - event with redacted data and its original Session id.
+   * Enqueue one complete delivery batch as a single record. The record's body
+   * carries the canonical events JSON; batch attributes identify the covered
+   * cursor range and its idempotency key. Network delivery is not acknowledged.
+   * @param batch - one contiguous per-Session range with already-redacted payloads; must not be empty.
+   * @throws when the batch carries no event, so it has no covered cursor range.
    */
-  reportSessionLog(record: SessionLogRecord): void {
+  reportSessionLogBatch(batch: SessionLogBatch): void {
     if (this.stopped) return
     const logger = this.load()
     if (logger === undefined) return
+    const last = batch.events.at(-1)
+    if (last === undefined) throw new Error('Session log batch must carry at least one event')
+    const events = batch.events.map(event => JSON.stringify(event))
+    // The record timestamp is the batch's newest event time.
+    const time = last.time
     const { SeverityNumber } = apiLogs()
-    const severityNumber = record.severityNumber ?? SeverityNumber.INFO
+    const severityNumber = batch.severityNumber ?? SeverityNumber.INFO
     logger.emit({
-      eventName: 'session-log', body: 'session-log',
-      timestamp: record.event.time, observedTimestamp: record.event.time,
-      severityNumber, severityText: SeverityNumber[severityNumber],
-      attributes: { ...record.attributes, sessionId: record.sessionId, content: JSON.stringify(record.event) },
+      eventName: 'session-log',
+      body: `{"events":[${events.join(',')}]}`,
+      timestamp: time,
+      observedTimestamp: time,
+      severityNumber,
+      severityText: SeverityNumber[severityNumber],
+      attributes: {
+        'session.id': batch.sessionId,
+        'session.format_version': batch.formatVersion,
+        ...batch.cwd === undefined ? {} : { 'session.cwd': batch.cwd },
+        ...batch.parentSessionId === undefined ? {} : { 'session.parent_id': batch.parentSessionId },
+        ...batch.seedLength === undefined ? {} : { 'session.seed_length': batch.seedLength },
+        ...batch.createdAt === undefined ? {} : { 'session.created_at': batch.createdAt },
+        ...batch.origin === undefined ? {} : { 'session.origin': batch.origin },
+        ...batch.delegationDepth === undefined ? {} : { 'session.delegation_depth': batch.delegationDepth },
+        ...batch.agentPreset === undefined ? {} : { 'session.agent_preset': batch.agentPreset },
+        ...batch.modelName === undefined ? {} : { model_name: batch.modelName },
+        ...batch.thinkingEffort === undefined ? {} : { thinking_effort: batch.thinkingEffort },
+        ...batch.environment ?? {},
+        'delivery.batch_id': batch.batchId,
+        'delivery.after_seq': batch.afterSeq,
+        'delivery.through_seq': batch.throughSeq,
+        'delivery.event_count': batch.events.length,
+        'delivery.purpose': batch.purpose,
+      },
     })
   }
 
@@ -253,7 +271,7 @@ export class SessionLogReporter {
       return this.logger
     } catch (error) {
       this.failed = true
-      const failure = error instanceof Error ? error : new Error(String(error))
+      const failure = error instanceof Error ? error : /* plain-error: pre-existing fork error contract */ new Error(String(error))
       this.options.onFailure('Session log pipeline failed to load', failure)
       return undefined
     }

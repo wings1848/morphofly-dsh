@@ -1,12 +1,12 @@
 import { Fragment, memo, useCallback, useMemo, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import clsx from 'clsx'
 import {
-  CodeBlock, DiffBlock, DisclosureRow, IconInspectOutlineRegular, ReadBlock, SearchBlock,
+  CodeBlock, DiffBlock, DisclosureRow, InspectButton, ReadBlock, SearchBlock,
   TerminalBlock, TextShimmer, WebBlock,
   diffTotals,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
-import type { PropsRenderSlots, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { OpenFileOptions, UseDisclosure } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { MessageImageLoader } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { CHAT_DIFF_MAX_LINES, type DiffCardModel } from '../models/diff-card-model.ts'
@@ -64,7 +64,8 @@ export interface ToolRowProps {
   read?: ReadCardModel | null | undefined
   /**
    * Image-card material for a call whose result is an image (derived by
-   * `imageCardModel`). Rendered through the `tool.call.images` slot, so the
+   * `imageCardModel`): thumbnails at the end of the collapsed row, the full
+   * gallery while expanded. Rendered through the `tool.call.images` slot, so the
    * tool layer never imports an attachment implementation nor handles URL
    * authorization.
    */
@@ -79,6 +80,8 @@ export interface ToolRowProps {
   loadImage?: MessageImageLoader | undefined
   search?: SearchCardModel | null | undefined
   web?: WebCardModelProps | null | undefined
+  /** Drawn at the end of the row while it is collapsed, for a row without an image card. */
+  preview?: ReactNode | undefined
   /** Read-only fields/list card derived from a successful recorded result. */
   details?: ToolDetailsModel | null | undefined
   state: ToolRowState
@@ -146,8 +149,13 @@ function FileTargetLink({ label, path, onOpenFile, contextMenuProps, onLinkKeyDo
   )
 }
 
-/** Visually hidden run-state label for color-only running and settlement cues. */
-function stateStatus(state: ToolRowState, t: TranslateNS<'conversation'>): string | null {
+/**
+ * Name a row state for the visually hidden label beside color-only running and settlement cues.
+ * @param state - row lifecycle state.
+ * @param t - conversation-namespace translator.
+ * @returns the localized state, or null for a successful call.
+ */
+export function stateStatus(state: ToolRowState, t: TranslateNS<'conversation'>): string | null {
   switch (state) {
     case 'preparing': return t('row.preparing')
     case 'running': return t('row.running')
@@ -183,6 +191,7 @@ export const ToolRow = memo(function ToolRow({
   loadImage,
   search,
   web,
+  preview,
   details,
   state,
   filePath,
@@ -441,14 +450,8 @@ export const ToolRow = memo(function ToolRow({
                         </>
                       )}
       {inspect !== undefined && (
-        <button
-          type="button"
-          className={css.inspectButton}
-          onClick={inspect}
-        >
-          <IconInspectOutlineRegular />
-          {t('row.inspect')}
-        </button>
+        <InspectButton label={t('row.inspect')} onClick={inspect}
+          className={detailsBody !== null ? css.detailsInspect : undefined} />
       )}
     </div>
   ) : undefined, [
@@ -456,8 +459,12 @@ export const ToolRow = memo(function ToolRow({
     imageBody, renderSlot, loadImage, searchBody, searchLabels, webBody, webLabels, inspect, t, onOpenFile,
     variant, bodyText, cardBody, outputText, state,
   ])
+  const imagePreview = useMemo(() => open || imageBody === null || renderSlot === undefined || loadImage === undefined
+    ? undefined
+    : renderSlot('tool.call.images', { images: imageBody.images, loadImage, align: 'start', inline: true }),
+  [open, imageBody, renderSlot, loadImage])
   return (
-    <div className={css.root} data-variant={variant} data-tool={toolName} data-state={state}>
+    <div className={css.root} data-inspect-scope data-variant={variant} data-tool={toolName} data-state={state}>
       {status !== null && <span className={css.visuallyHidden}>{status}</span>}
       <DisclosureRow
         rowClassName={css.row}
@@ -472,6 +479,7 @@ export const ToolRow = memo(function ToolRow({
         keepContentWhenOpen
         onToggle={toggleExpand}
         collapsedContent={collapsedContent}
+        headerAccessory={imagePreview ?? (open ? undefined : preview)}
       >
         {expandedContent}
       </DisclosureRow>
