@@ -27,16 +27,16 @@ id: 2026-11-06-session-format-v5
 baseline: false
 changes:
   - root: "SessionHeader"
-    previous: "2026-09-16-session-format-v4"
-    after: "22c6899a78214dd841c266348ae997027ef391174ddb21127f1b71dc1b362824"
+    previous: "2026-12-03-session-origin-rewind"
+    after: "a043e6282c20f01bad1e9e2ddd8bf83a55049edb7a056e31829280ef0cb9fbcf"
     decision: version-bump
   - root: "event:assistant/attempt"
-    previous: "2026-09-16-session-format-v4"
+    previous: "2026-12-16-browser-screenshot-css-viewport"
     after: "eb2e8ef1a8e29feab9c67af239ff11fbfcb0fa4447cb6947447f4f8df93bf8c3"
     decision: version-bump
   - root: "event:assistant/message"
-    previous: "2026-09-16-session-format-v4"
-    after: "11ba43079605f7723b9ad4f2e94251f2d0a55adcf0e22687aa234f17cc977e1f"
+    previous: "2026-12-16-browser-screenshot-css-viewport"
+    after: "bd4b71b1aa817f4864dcfcc2ce61239d002163ad0bcd90b61c0395d9358f5a3f"
     decision: version-bump
 ```
 
