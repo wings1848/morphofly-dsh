@@ -18,14 +18,17 @@
   en: d6112142a705ec43
   zh: f0914d9e37216f97
 /deepseek-ai-dsh-session-persistence-jsonl/use-this-package/when-to-choose-it:
-  en: 8fca7647035f8795
-  zh: 0bfb12da95611091
+  en: b46098d5eae1c798
+  zh: 301cc2ac293ff76f
 /deepseek-ai-dsh-session-persistence-jsonl/use-this-package/minimal-configuration:
   en: fdb854aaf6245490
   zh: c66fa51e77d84ab4
 /deepseek-ai-dsh-session-persistence-jsonl/use-this-package/on-disk-layout:
   en: e20cf32540d7c785
   zh: 67e182529e9211ca
+/deepseek-ai-dsh-session-persistence-jsonl/use-this-package/assistant-streams-beside-the-log:
+  en: 56e195552268f835
+  zh: 50567de80b393de6
 /deepseek-ai-dsh-session-persistence-jsonl/use-this-package/durability-and-crash-semantics:
   en: cb42253695e57a0e
   zh: d1d615288cd45cf8
@@ -66,8 +69,8 @@
   en: 53ce4da7ce68d21c
   zh: 10f40bc354100f77
 /deepseek-ai-dsh-session-persistence-jsonl/known-limitations-and-deferred-work:
-  en: 58d67b75d84c3603
-  zh: e0f4be20fcca062c
+  en: 051f656bef51649e
+  zh: b4ee4406a0ac52a1
 /deepseek-ai-dsh-session-persistence-jsonl/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98
